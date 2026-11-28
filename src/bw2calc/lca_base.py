@@ -96,7 +96,9 @@ class LCABase(Iterator):
         previous = solver.iparm[[0, 7]]
         no_pardiso_refinement(solver)
         try:
-            return spsolve(matrix, rhs, solver=solver)
+            # Not `spsolve`, which would compare `matrix` with the factorized one once more;
+            # `squeeze` as `spsolve` does
+            return solver.solve(matrix, rhs).squeeze()
         finally:
             # Other solves with this solver keep their settings, including any set by the user
             solver.iparm[[0, 7]] = previous
