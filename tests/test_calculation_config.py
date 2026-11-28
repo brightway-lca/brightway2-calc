@@ -539,3 +539,17 @@ def test_iterative_refinement_pardiso_fast_supply_arrays(monkeypatch, config, re
     assert (solvers[0].iparm[6] > 0) == refined
     expected = np.linalg.solve(lca.technosphere_matrix.toarray(), lca.demand_array)
     assert np.allclose(result[:, 0], expected)
+
+
+@needs_pardiso
+def test_iterative_refinement_pardiso_keeps_user_iparm(pardiso_solve_settings):
+    lca = LCA(
+        {1: 1},
+        data_objs=[lognormal_datapackage()],
+        calculation_config={"iterative_refinement": False},
+    )
+    lca.lci(factorize=True)
+    lca._pardiso_solver.iparm[[0, 7]] = 1
+    lca.lci(demand={2: 1})
+    assert pardiso_solve_settings[-1] == (1, 0)
+    assert lca._pardiso_solver.iparm[[0, 7]].tolist() == [1, 1]

@@ -11,7 +11,7 @@ import numpy as np
 from bw2calc import PYPARDISO, spsolve
 from bw2calc.calculation_config import CalculationConfig
 from bw2calc.errors import EmptyBiosphere, NonsquareTechnosphere
-from bw2calc.utils import lu_solver, pardiso_refinement
+from bw2calc.utils import lu_solver, no_pardiso_refinement
 
 if PYPARDISO:
     from pypardiso.pardiso_wrapper import PyPardisoError, PyPardisoSolver
@@ -78,7 +78,7 @@ class LCABase(Iterator):
         module-level ``spsolve``, so that pypardiso state isn't shared between objects, and
         so that ``_delete_solver_state`` knows whether there is anything to release.
         ``refine=False`` skips PARDISO's iterative refinement; see
-        ``bw2calc.utils.pardiso_refinement``."""
+        ``bw2calc.utils.no_pardiso_refinement``."""
         if not PYPARDISO:
             return spsolve(matrix, rhs)
         solver = self._pardiso_solver
@@ -89,16 +89,17 @@ class LCABase(Iterator):
         if refine:
             return spsolve(matrix, rhs, solver=solver)
         # CSR as in `spsolve`, so that it reuses this factorization. Factorizing first fills
-        # in MKL's default `iparm`, which `pardiso_refinement` keeps.
+        # in MKL's default `iparm`, which `no_pardiso_refinement` keeps.
         matrix = matrix.tocsr()
         if not solver._is_already_factorized(matrix):
             solver.factorize(matrix)
-        pardiso_refinement(solver, False)
+        previous = solver.iparm[[0, 7]]
+        no_pardiso_refinement(solver)
         try:
             return spsolve(matrix, rhs, solver=solver)
         finally:
-            # Other solves with this solver refine, as they did before
-            pardiso_refinement(solver, True)
+            # Other solves with this solver keep their settings, including any set by the user
+            solver.iparm[[0, 7]] = previous
 
     def _has(self, name: str) -> bool:
         """Check for an ``LCA`` attribute or its ``MultiLCA`` equivalent."""
