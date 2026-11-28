@@ -574,3 +574,15 @@ def test_iterative_refinement_pardiso_keeps_user_iparm(pardiso_solve_settings):
     lca.lci(demand={2: 1})
     assert pardiso_solve_settings[-1] == (1, 0)
     assert lca._pardiso_solver.iparm[[0, 7]].tolist() == [1, 1]
+
+
+@needs_pardiso
+def test_pardiso_writes_back_iparm_defaults():
+    # `no_pardiso_refinement` sets `iparm[0] = 1`, so MKL then reads every `iparm` field as it
+    # is: the scaling (`iparm[10]`) and matching (`iparm[12]`) of the factorization must be there
+    solver = lca_base.PyPardisoSolver()
+    assert not solver.iparm.any()
+    solver.factorize(sparse.csr_matrix(np.array([[1.0, 0.0], [-1.0, 1.0]])))
+    assert solver.iparm[0] == 1
+    assert solver.iparm[10] and solver.iparm[12]
+    solver.free_memory(everything=True)
