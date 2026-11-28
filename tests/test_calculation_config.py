@@ -1,3 +1,6 @@
+import ctypes
+import re
+
 import bw_processing as bwp
 import numpy as np
 import pytest
@@ -18,7 +21,7 @@ from bw2calc import (
     lca_base,
 )
 from bw2calc.fast_supply_arrays import FastSupplyArraysMixin
-from bw2calc.utils import lu_solver
+from bw2calc.utils import lu_solver, no_pardiso_refinement
 
 
 def lognormal_datapackage():
@@ -585,4 +588,26 @@ def test_pardiso_writes_back_iparm_defaults():
     solver.factorize(sparse.csr_matrix(np.array([[1.0, 0.0], [-1.0, 1.0]])))
     assert solver.iparm[0] == 1
     assert solver.iparm[10] and solver.iparm[12]
+    solver.free_memory(everything=True)
+
+
+@needs_pardiso
+def test_no_pardiso_refinement_perturbed_pivots():
+    solver = lca_base.PyPardisoSolver()
+    # The library pypardiso loaded, which need not be the `mkl` package installed with it
+    text = ctypes.create_string_buffer(256)
+    solver.libmkl.mkl_get_version_string(text, len(text))
+    mkl = tuple(int(part) for part in re.search(rb"Version (\d+)\.(\d+)", text.value).groups())
+    # Pairs of processes which consume each other, with a loop gain of 1 / (1 + 3e-14): so
+    # close to singular that PARDISO perturbs the pivots
+    matrix = sparse.block_diag([np.array([[1.0, -1.0], [-1.0, 1.0 + 3e-14]])] * 100, "csr")
+    rhs = np.ones(200)
+    solver.factorize(matrix)
+    solver.solve(matrix, rhs)
+    assert solver.iparm[13] > 0
+    assert solver.iparm[6] > 0
+    no_pardiso_refinement(solver)
+    solver.solve(matrix, rhs)
+    # Before MKL 2025.1, a maximum of 0 steps still allows two when pivots were perturbed
+    assert (solver.iparm[6] == 0) == (mkl >= (2025, 1))
     solver.free_memory(everything=True)

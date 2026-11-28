@@ -69,8 +69,9 @@ class CalculationConfig(BaseModel):
         ``FastSupplyArraysMixin``. Solves without ``factorize=True``,
         ``FastScoresOnlyMultiLCA.solve_adjoint``, and the reference solves of ``IterativeLCA``
         are always refined. With PARDISO the setting holds until the next Monte Carlo
-        iteration resets the solver, also for solves on a changed technosphere matrix. No
-        effect with SuperLU.
+        iteration resets the solver, also for solves on a changed technosphere matrix. MKL
+        before 2025.1 still lets PARDISO refine when pivots were perturbed, and MKL 2024 and
+        older refine only then by default, so there it changes nothing. No effect with SuperLU.
 
     Example
     -------

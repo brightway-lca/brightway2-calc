@@ -281,8 +281,9 @@ def no_pardiso_refinement(solver: Any) -> None:
 
     pypardiso leaves ``iparm`` at 0, so MKL uses its defaults, up to two refinement steps
     among them, and writes them back into ``iparm`` on the first call. This keeps those
-    values (``iparm[0] = 1``) but sets the maximum number of steps, ``iparm[7]``, to 0,
-    which skips refinement even when pivots were perturbed (``iparm[13]``)."""
+    values (``iparm[0] = 1``) but sets the maximum number of steps, ``iparm[7]``, to 0.
+    From MKL 2025.1 on, PARDISO then takes no step. Older versions still take up to two when
+    pivots were perturbed (``iparm[13] > 0``); in MKL 2024 and older, 0 is also the default."""
     solver.iparm[0] = 1
     solver.iparm[7] = 0
 
