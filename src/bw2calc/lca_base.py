@@ -32,11 +32,12 @@ PLURAL_ATTRIBUTES = {
 
 
 def _release_pardiso_solver(solver) -> None:
-    """Release all of MKL's memory held by ``solver``; called when its LCA object goes away."""
+    """Release all of MKL's memory held by ``solver``, logging rather than raising errors."""
     try:
         solver.free_memory(everything=True)
     except Exception as exc:
-        # Runs during garbage collection or interpreter shutdown, so there is nobody to raise to
+        # Runs during garbage collection or interpreter shutdown, where there is nobody to raise
+        # to, or in a `finally` block, where raising would hide the original error
         logger.debug(
             "Could not release pypardiso solver memory: %s",
             exc,

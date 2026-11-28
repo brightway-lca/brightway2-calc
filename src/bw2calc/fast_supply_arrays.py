@@ -4,6 +4,7 @@ import numpy as np
 from scipy import sparse
 
 from bw2calc import PYPARDISO, UMFPACK
+from bw2calc.lca_base import _release_pardiso_solver
 from bw2calc.utils import lu_solver, no_pardiso_refinement
 
 if PYPARDISO:
@@ -84,14 +85,18 @@ class FastSupplyArraysMixin:
         supply_arrays = []
 
         solver = PyPardisoSolver()
-        solver.factorize(self.technosphere_matrix)
-        if not self.calculation_config.iterative_refinement:
-            no_pardiso_refinement(solver)
+        try:
+            solver.factorize(self.technosphere_matrix)
+            if not self.calculation_config.iterative_refinement:
+                no_pardiso_refinement(solver)
 
-        for demand_chunk in self._demand_chunks(demands, self.chunk_size):
-            b = solver._check_b(self.technosphere_matrix, demand_chunk)
-            solver.set_phase(33)
-            supply_arrays.append(solver._call_pardiso(self.technosphere_matrix, b))
+            for demand_chunk in self._demand_chunks(demands, self.chunk_size):
+                b = solver._check_b(self.technosphere_matrix, demand_chunk)
+                solver.set_phase(33)
+                supply_arrays.append(solver._call_pardiso(self.technosphere_matrix, b))
+        finally:
+            # Otherwise MKL keeps the factorization until the process ends
+            _release_pardiso_solver(solver)
 
         return np.hstack(supply_arrays)
 

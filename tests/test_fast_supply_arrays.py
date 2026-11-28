@@ -1,6 +1,6 @@
 """Unit tests for FastSupplyArraysMixin."""
 
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -250,6 +250,29 @@ class TestCalculateSupplyArraysPARDISO:
 
             # Check result shape
             assert result.shape == (basic_lca.technosphere_matrix.shape[0], 3)
+
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_calculate_supply_arrays_pardiso_frees_memory(
+        self, basic_lca, only_pypardiso_available, mock_pypardiso_solver, fails
+    ):
+        """Test that MKL's memory is released after the solves, also when one fails."""
+        solver = mock_pypardiso_solver()
+        if fails:
+            solver._call_pardiso = Mock(side_effect=RuntimeError("solve failed"))
+        demand = np.zeros(len(basic_lca.dicts.product))
+        demand[basic_lca.dicts.product[1]] = 1.0
+
+        with (
+            patch("bw2calc.fast_supply_arrays.PyPardisoSolver", return_value=solver),
+            patch("bw2calc.fast_supply_arrays.PYPARDISO", True),
+        ):
+            if fails:
+                with pytest.raises(RuntimeError, match="solve failed"):
+                    basic_lca.calculate_supply_arrays([demand])
+            else:
+                basic_lca.calculate_supply_arrays([demand])
+
+        solver.free_memory.assert_called_once_with(everything=True)
 
 
 class TestCalculateSupplyArraysEdgeCases:
