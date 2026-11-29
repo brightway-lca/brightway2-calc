@@ -625,6 +625,59 @@ def test_iterative_solver_type_error_is_not_hidden():
         lca.lci()
 
 
+def test_iterative_solver_exception_falls_back(caplog):
+    """Some solvers raise instead of returning a non-zero `info`, e.g. MINRES with an
+    indefinite preconditioner; one bad Monte Carlo sample mustn't stop the run."""
+    caplog.set_level("DEBUG", logger="bw2calc")
+    calls = []
+
+    def solver(matrix, demand, **kwargs):
+        calls.append(1)
+        raise ValueError("indefinite preconditioner")
+
+    kwargs = dict(data_objs=mc_basic, calculation_config={"use_distributions": True, "seed": 42})
+    reference = LCA({3: 1}, **kwargs)
+    lca = IterativeLCA({3: 1}, iter_solver=solver, max_consecutive_failures=2, **kwargs)
+    reference.lci()
+    lca.lci()
+    for _ in range(4):
+        next(reference)
+        next(lca)
+        assert np.allclose(lca.supply_array, reference.supply_array)
+
+    # A solver which always raises is skipped like one which never converges.
+    assert len(calls) == 2
+    assert lca.solver_stats == {"reference": 1, "fallback_iterative": 4}
+    failures = [r for r in caplog.records if r.getMessage().startswith("Iterative stage")]
+    assert any("indefinite preconditioner" in r.getMessage() for r in failures)
+    assert any(r.exc_info and r.exc_info[0] is ValueError for r in failures)
+
+
+def test_iterative_fallback_solver_exception_falls_back_to_direct():
+    def solver(matrix, demand, **kwargs):
+        raise ValueError("breakdown")
+
+    kwargs = dict(data_objs=mc_basic, calculation_config={"use_distributions": True, "seed": 42})
+    reference = LCA({3: 1}, **kwargs)
+    lca = IterativeLCA({3: 1}, iter_solver=solver, fallback_solver=solver, **kwargs)
+    reference.lci()
+    lca.lci()
+    for _ in range(2):
+        next(reference)
+        next(lca)
+        assert np.allclose(lca.supply_array, reference.supply_array)
+    assert lca.solver_stats == {"reference": 1, "direct": 2}
+
+
+def test_iterative_solver_keyboard_interrupt_propagates():
+    def solver(matrix, demand, **kwargs):
+        raise KeyboardInterrupt
+
+    lca = IterativeLCA({1: 1}, data_objs=basic, iter_solver=solver, direct_first_solve=False)
+    with pytest.raises(KeyboardInterrupt):
+        lca.lci()
+
+
 def test_iterative_passes_tol_to_solvers_without_rtol():
     calls = []
 

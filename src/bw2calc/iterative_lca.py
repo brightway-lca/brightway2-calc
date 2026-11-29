@@ -453,10 +453,19 @@ class IterativeSolverMixin:
 
             kwargs["callback"] = callback
 
+        error = None
         try:
             solution, info = self._call_solver(solver, matrix, demand, kwargs)
         except _TimeLimitExceeded:
             solution, info = (None if trust_info else last_iterate), "time limit"
+        except TypeError:
+            # Usually a solver with the wrong signature: a usage error, not a failed solve.
+            raise
+        except Exception as exc:
+            # Some solvers signal failure by raising instead of returning a non-zero
+            # `info`, e.g. MINRES with an indefinite preconditioner. Treat that like any
+            # other failure, so that one bad Monte Carlo sample doesn't stop the run.
+            solution, info, error = None, f"exception: {exc!r}", exc
         if solution is not None:
             solution = np.array(solution)
             if (info == 0 or not trust_info) and self._solution_is_acceptable(
@@ -470,6 +479,7 @@ class IterativeSolverMixin:
             "Iterative stage %s failed (info=%s)",
             stage,
             info,
+            exc_info=error,
             extra={
                 "stage": stage,
                 "info": info,
@@ -728,7 +738,13 @@ class IterativeLCA(IterativeSolverMixin, LCA):
     the true residual is checked against
     ``residual_factor * max(rtol * ||b||, atol)`` instead.
 
-    Every rejected solution is logged as a debug message on the ``bw2calc`` logger.
+    An exception raised by ``iter_solver`` or ``fallback_solver`` counts as a failure of
+    that stage, and the next stage runs; some solvers raise instead of returning a
+    non-zero ``info``, e.g. MINRES with an indefinite preconditioner. A ``TypeError``
+    still propagates, as it usually means the solver has the wrong signature.
+
+    Every rejected solution and solver exception is logged as a debug message on the
+    ``bw2calc`` logger.
 
     Jacobi preconditioner
     ---------------------
