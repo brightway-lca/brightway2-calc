@@ -106,7 +106,7 @@ class CalculationConfig(BaseModel):
     matrices: dict[str, MatrixConfig] = {}
     iterative_refinement: bool = True
     cancellation_tolerance: Union[
-        Literal["round-off"], Annotated[float, Field(ge=0, lt=1)], None
+        Literal["round-off"], Annotated[float, Field(ge=0, lt=1, allow_inf_nan=False)], None
     ] = "round-off"
 
     def _matrix(self, matrix_label: str) -> MatrixConfig:
