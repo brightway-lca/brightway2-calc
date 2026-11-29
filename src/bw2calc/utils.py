@@ -361,7 +361,8 @@ def snap_cancelled_entries(mapped_matrix, tolerance: float, positions: Any = Non
     Gross is built the way matrix_utils builds the matrix: values of a group which sums
     duplicates (``sum_intra_duplicates``) are added up per entry, and a group whose package has
     ``sum_inter_duplicates`` adds to the gross of earlier groups, while one without overwrites
-    it. ``NaN`` values, which matrix_utils doesn't insert, are skipped.
+    it. ``NaN`` values, which matrix_utils doesn't insert, are skipped. Entries with an
+    infinite value are never set to zero.
 
     ``positions`` is the cache returned by an earlier call on the same ``mapped_matrix``; the
     positions of each group's entries in ``matrix.data`` don't change between iterations.
@@ -407,7 +408,10 @@ def snap_cancelled_entries(mapped_matrix, tolerance: float, positions: Any = Non
 
     net = matrix.data
     with np.errstate(invalid="ignore"):
-        cancelled = (net != 0) & (gross > 0) & (np.abs(net) <= tolerance * gross)
+        # An infinite value makes gross infinite too; it isn't a cancellation
+        cancelled = (
+            (net != 0) & (gross > 0) & np.isfinite(gross) & (np.abs(net) <= tolerance * gross)
+        )
     if not cancelled.any():
         return empty, empty, positions
     net[cancelled] = 0.0

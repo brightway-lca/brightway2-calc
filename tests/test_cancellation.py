@@ -287,3 +287,19 @@ def test_snap_multi_lca():
     assert mlca.cancelled_products == []
     next(mlca)
     assert entry(mlca) == 0
+
+
+@pytest.mark.parametrize("values", [[np.inf, 1.0], [-np.inf, 1.0]])
+def test_infinite_not_snapped(values):
+    dp = bwp.create_datapackage()
+    production(dp)
+    dp.add_persistent_vector(
+        matrix="technosphere_matrix",
+        data_array=np.array(values),
+        name="infinite",
+        indices_array=np.array([(2, 101)] * 2, dtype=bwp.INDICES_DTYPE),
+    )
+    lca = LCA({1: 1}, data_objs=[dp])
+    lca.load_lci_data()
+    assert not np.isfinite(entry(lca))
+    assert lca.cancelled_products == []
