@@ -49,6 +49,14 @@ jobs:
           python -VV
           python -m pip install --upgrade pip setuptools wheel
 
+      # Temporary: lxml 6.2.1 (2026-11-29) has no Windows wheel for Python 3.14, and building
+      # it from source fails. `pip install .[testing]` keeps an installed version which
+      # satisfies the requirements. Remove once lxml publishes the wheel.
+      - name: Pin lxml on Windows with Python 3.14
+        if: matrix.os == 'windows-latest' && matrix.py-version == '3.14'
+        run: |
+          pip install "lxml<6.2.1"
+
       # install testing
       - name: Install package and test deps
         run: |
