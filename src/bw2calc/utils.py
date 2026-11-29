@@ -340,14 +340,48 @@ def production_pivot_map(rows: np.ndarray, cols: np.ndarray, shape: tuple) -> np
     return pivot_rows
 
 
-def _entry_positions(matrix: sparse.csr_matrix, rows: np.ndarray, cols: np.ndarray) -> np.ndarray:
-    """Positions in ``matrix.data`` of the stored entries ``(rows, cols)``, which must exist."""
-    n_cols = matrix.shape[1]
-    stored_rows = np.repeat(np.arange(matrix.shape[0], dtype=np.int64), np.diff(matrix.indptr))
-    keys = stored_rows * n_cols + matrix.indices.astype(np.int64)
-    order = np.argsort(keys, kind="stable")
-    wanted = np.asarray(rows, dtype=np.int64) * n_cols + np.asarray(cols, dtype=np.int64)
-    return order[np.searchsorted(keys[order], wanted)]
+class _EntryPositions:
+    """Where the values of each resource group of a ``MappedMatrix`` go in ``matrix.data``.
+
+    ``groups`` has one ``(positions, inverse)`` tuple per resource group: ``positions`` are the
+    indices in ``matrix.data`` the group writes to, or ``None`` for an empty group. For a group
+    which sums duplicates, ``positions`` are unique, and ``inverse`` gives the index in
+    ``positions`` of each of the group's values; otherwise ``inverse`` is ``None``.
+
+    Only valid while the structure of the matrix is the same; see ``matches``."""
+
+    def __init__(self, mapped_matrix):
+        matrix = mapped_matrix.matrix
+        # Copies, as these arrays can be changed in place
+        self.indptr, self.indices = matrix.indptr.copy(), matrix.indices.copy()
+
+        # Stored entries as sorted integer keys, built once for all groups
+        n_cols = matrix.shape[1]
+        stored_rows = np.repeat(np.arange(matrix.shape[0], dtype=np.int64), np.diff(matrix.indptr))
+        keys = stored_rows * n_cols + matrix.indices.astype(np.int64)
+        order = np.argsort(keys, kind="stable")
+        keys = keys[order]
+
+        def find(rows, cols):
+            wanted = np.asarray(rows, dtype=np.int64) * n_cols + np.asarray(cols, dtype=np.int64)
+            return order[np.searchsorted(keys, wanted)]
+
+        self.groups = []
+        for group in mapped_matrix.groups:
+            if group.empty:
+                self.groups.append((None, None))
+            elif group.aggregate:
+                self.groups.append(
+                    np.unique(find(group.row_masked, group.col_masked), return_inverse=True)
+                )
+            else:
+                self.groups.append((find(group.row_matrix, group.col_matrix), None))
+
+    def matches(self, matrix) -> bool:
+        """Whether ``matrix`` still stores the same entries in the same order."""
+        return np.array_equal(self.indptr, matrix.indptr) and np.array_equal(
+            self.indices, matrix.indices
+        )
 
 
 def snap_cancelled_entries(mapped_matrix, tolerance: float, positions: Any = None) -> tuple:
@@ -364,8 +398,9 @@ def snap_cancelled_entries(mapped_matrix, tolerance: float, positions: Any = Non
     it. ``NaN`` values, which matrix_utils doesn't insert, are skipped. Entries with an
     infinite value are never set to zero.
 
-    ``positions`` is the cache returned by an earlier call on the same ``mapped_matrix``; the
-    positions of each group's entries in ``matrix.data`` don't change between iterations.
+    ``positions`` is the cache returned by an earlier call on the same ``mapped_matrix``, as
+    the positions of each group's entries in ``matrix.data`` don't normally change between
+    iterations. It is rebuilt if the stored entries of the matrix did change.
 
     Returns ``(rows, cols, positions)``: the matrix indices of the entries set to zero, and the
     cache for the next call. Only works on CSR matrices; other formats are left as they are."""
@@ -374,30 +409,18 @@ def snap_cancelled_entries(mapped_matrix, tolerance: float, positions: Any = Non
     if getattr(matrix, "format", None) != "csr":
         return empty, empty, positions
 
-    nnz = len(matrix.data)
-    if positions is None:
-        positions = []
-        for group in mapped_matrix.groups:
-            if group.empty:
-                positions.append((None, None))
-            elif group.aggregate:
-                pos = _entry_positions(matrix, group.row_masked, group.col_masked)
-                # The entries a summing group writes to, each once
-                touched = np.flatnonzero(np.bincount(pos, minlength=nnz))
-                positions.append((pos, touched))
-            else:
-                positions.append(
-                    (_entry_positions(matrix, group.row_matrix, group.col_matrix), None)
-                )
+    if positions is None or not positions.matches(matrix):
+        positions = _EntryPositions(mapped_matrix)
 
-    gross = np.zeros(nnz)
-    for group, (pos, touched) in zip(mapped_matrix.groups, positions):
+    gross = np.zeros(len(matrix.data))
+    for group, (pos, inverse) in zip(mapped_matrix.groups, positions.groups):
         if pos is None or not len(pos):
             continue
         values = np.abs(group.data_current)
-        if touched is not None:
-            # Gross of each entry of a group which sums duplicates; much faster than ``np.add.at``
-            pos, values = touched, np.bincount(pos, weights=values, minlength=nnz)[touched]
+        if inverse is not None:
+            # Gross of each entry of a group which sums duplicates; much faster than
+            # ``np.add.at``, and the work depends on the size of the group, not the matrix
+            values = np.bincount(inverse, weights=values, minlength=len(pos))
         keep = ~np.isnan(values)
         pos, values = pos[keep], values[keep]
         if group.package.metadata["sum_inter_duplicates"]:

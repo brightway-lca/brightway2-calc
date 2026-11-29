@@ -1,7 +1,10 @@
+import warnings
+
 import bw_processing as bwp
 import numpy as np
 import pytest
 from pydantic import ValidationError
+from scipy.sparse import SparseEfficiencyWarning
 
 from bw2calc import LCA, MultiLCA
 from bw2calc.calculation_config import CalculationConfig
@@ -314,3 +317,25 @@ def test_cancelled_products_before_loading():
         data_objs=[package()],
     )
     assert mlca.cancelled_products == []
+
+
+def test_positions_rebuilt_after_structure_change():
+    lca = LCA({1: 1}, data_objs=[array_package()], calculation_config={"use_arrays": True})
+    lca.lci()
+    assert entry(lca) == 0
+    # Drops the stored zero, so the cached positions no longer fit `matrix.data`
+    lca.technosphere_mm.matrix.eliminate_zeros()
+    assert lca.technosphere_mm.matrix.nnz == 3
+
+    with warnings.catch_warnings():
+        # matrix_utils inserts the entry again
+        warnings.simplefilter("ignore", SparseEfficiencyWarning)
+        next(lca)
+    assert np.isclose(entry(lca), 0.05)
+    assert lca.cancelled_products == []
+    assert np.allclose(lca.technosphere_matrix.toarray(), [[1, -0.5], [0.05, 1]])
+
+    next(lca)
+    assert entry(lca) == 0
+    assert lca.cancelled_products == [2]
+    assert np.allclose(lca.technosphere_matrix.toarray(), [[1, -0.5], [0, 1]])
