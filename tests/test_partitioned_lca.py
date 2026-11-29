@@ -620,3 +620,48 @@ def test_missing_bw_graph_tools_raises(monkeypatch):
     monkeypatch.setattr(partitioned_lca, "find_spec", lambda name: None)
     with pytest.raises(ImportError, match="bw2calc\\[partitioned\\]"):
         PartitionedMonteCarloLCA({3: 1}, ["static_db"], [])
+
+
+# ---------------------------------------------------------------------------
+# Cancelling technosphere entries
+# ---------------------------------------------------------------------------
+
+
+def _make_cancelling_static_dp():
+    """Static package where S1 also has exchanges with P2 which cancel: 1 - 0.7 - 0.2 - 0.1."""
+    dp = _make_static_dp()
+    dp.add_persistent_vector(
+        matrix="technosphere_matrix",
+        indices_array=np.array([(2, 100)] * 4, dtype=bwp.INDICES_DTYPE),
+        data_array=np.array([1.0, -0.7, -0.2, -0.1]),
+        name="cancelling",
+    )
+    return dp
+
+
+def test_cancelled_products_static():
+    pmc = PartitionedMonteCarloLCA(
+        demand={3: 1},
+        static_databases=["static_db"],
+        data_objs=[_make_cancelling_static_dp(), _make_stochastic_dp(), _make_method_dp()],
+    )
+    assert pmc.cancelled_products == []
+    pmc.lci()
+    pmc.lcia()
+    assert pmc.cancelled_products == [2]
+    assert pmc.score == pytest.approx(3.2)
+    next(pmc)
+    assert pmc.cancelled_products == [2]
+
+
+def test_cancellation_tolerance_none_static():
+    from bw2calc.calculation_config import CalculationConfig
+
+    pmc = PartitionedMonteCarloLCA(
+        demand={3: 1},
+        static_databases=["static_db"],
+        data_objs=[_make_cancelling_static_dp(), _make_stochastic_dp(), _make_method_dp()],
+        calculation_config=CalculationConfig(use_distributions=True, cancellation_tolerance=None),
+    )
+    pmc.lci()
+    assert pmc.cancelled_products == []
