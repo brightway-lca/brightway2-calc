@@ -75,7 +75,8 @@ class CalculationConfig(BaseModel):
         residue like 1e-17, which solvers don't see as singular. Applied when the matrix is
         built and after each Monte Carlo iteration; the entries stay stored. The products of
         the entries set to zero are in the LCA object's ``cancelled_products``. Default
-        ``1e-12``; ``None`` turns it off. See
+        ``1e-12``; ``None`` turns it off. Must be less than 1, as the net value of an entry
+        built from a single value is its gross. See
         https://github.com/brightway-lca/brightway2-calc/issues/201.
 
     Example
@@ -99,7 +100,7 @@ class CalculationConfig(BaseModel):
     derive_group_seeds: Optional[bool] = None
     matrices: dict[str, MatrixConfig] = {}
     iterative_refinement: bool = True
-    cancellation_tolerance: Optional[float] = Field(default=1e-12, ge=0)
+    cancellation_tolerance: Optional[float] = Field(default=1e-12, ge=0, lt=1)
 
     def _matrix(self, matrix_label: str) -> MatrixConfig:
         matrix = self.matrices.get(matrix_label)

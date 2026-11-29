@@ -69,8 +69,9 @@ def entry(lca, product=2, activity=101):
 def test_config_default():
     assert CalculationConfig().cancellation_tolerance == 1e-12
     assert CalculationConfig(cancellation_tolerance=None).cancellation_tolerance is None
-    with pytest.raises(ValidationError):
-        CalculationConfig(cancellation_tolerance=-1)
+    for value in (-1, 1, 2.5, float("inf"), float("nan")):
+        with pytest.raises(ValidationError):
+            CalculationConfig(cancellation_tolerance=value)
 
 
 def test_residue_without_snapping():
