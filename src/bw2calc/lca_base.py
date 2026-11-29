@@ -75,11 +75,17 @@ class LCABase(Iterator):
         so that ``_delete_solver_state`` knows whether there is anything to release."""
         if not PYPARDISO:
             return spsolve(matrix, rhs)
+        return spsolve(matrix, rhs, solver=self._own_pardiso_solver())
+
+    def _own_pardiso_solver(self):
+        """Return this object's own pypardiso solver, creating it if needed, and mark it as
+        holding a factorization for ``_delete_solver_state`` to release. Only call this when
+        ``PYPARDISO`` is true."""
         if self._pardiso_solver is None:
             self._pardiso_solver = PyPardisoSolver()
             weakref.finalize(self, _release_pardiso_solver, self._pardiso_solver)
         self._used_pypardiso = True
-        return spsolve(matrix, rhs, solver=self._pardiso_solver)
+        return self._pardiso_solver
 
     def _has(self, name: str) -> bool:
         """Check for an ``LCA`` attribute or its ``MultiLCA`` equivalent."""
