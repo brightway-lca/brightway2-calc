@@ -304,3 +304,13 @@ def test_infinite_not_snapped(values):
     lca.load_lci_data()
     assert not np.isfinite(entry(lca))
     assert lca.cancelled_products == []
+
+
+def test_cancelled_products_before_loading():
+    assert LCA({1: 1}, data_objs=[package()]).cancelled_products == []
+    mlca = MultiLCA(
+        demands={"x": {1: 1}},
+        method_config=MethodConfig(impact_categories=[("a",)]),
+        data_objs=[package()],
+    )
+    assert mlca.cancelled_products == []

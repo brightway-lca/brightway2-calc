@@ -106,6 +106,7 @@ class LCA(LCABase):
         if not isinstance(demand, Mapping):
             raise ValueError("Demand must be a dictionary")
 
+        self.cancelled_products = []
         self.calculation_config = resolve_calculation_config(
             calculation_config,
             seed_override=seed_override,
