@@ -98,8 +98,12 @@ class FastScoresOnlyMultiLCA(IterativeSolverMixin, MultiLCA, FastSupplyArraysMix
     preconditioner and the reference factorization shared by all demands, the forward error
     of each solution checked against the reference factorization, and the fallback stages
     of ``IterativeLCA``. With ``use_guess``, each demand starts from its own solution in the
-    previous iteration, which is kept in ``guess`` (one column per demand).
-    ``solver_stats`` counts the solves done by each stage, over all demands.
+    previous iteration, which is kept in ``guess`` (one column per demand, so a second copy
+    of ``supply_array``; pass ``use_guess=False`` to save this memory with many demands).
+    Failures of the iterative stages are counted per demand, so one hard demand is skipped
+    without affecting the others, and if a draw needs the direct fallback, it is factorized
+    once for all demands. ``solver_stats`` counts the solves done by each stage, over all
+    demands.
 
     Call :meth:`reset_reference` to drop the reference factorization, e.g. after a rejected
     draw became the reference; the next solve is direct again, and becomes the new
@@ -128,7 +132,8 @@ class FastScoresOnlyMultiLCA(IterativeSolverMixin, MultiLCA, FastSupplyArraysMix
         self._default_direction = direction is None
         self.residual_tolerance = residual_tolerance
 
-        if UMFPACK:
+        # The iterative solver doesn't use `FastSupplyArraysMixin`
+        if UMFPACK and self.linear_solver != "iterative":
             warnings.warn(
                 """Using UMFPACK - the speedups in `FastSupplyArraysMixin` work better when using PARDISO"""  # noqa: E501
             )
@@ -271,7 +276,8 @@ class FastScoresOnlyMultiLCA(IterativeSolverMixin, MultiLCA, FastSupplyArraysMix
             self._load_datapackages()
             self.build_precalculated()
 
-        if not (PYPARDISO or UMFPACK or (self._use_iterative() and not self._use_adjoint())):
+        iterative = self._use_iterative(len(self.demand_keys)) and not self._use_adjoint()
+        if not (PYPARDISO or UMFPACK or iterative):
             raise ValueError(NO_FAST_SOLVER)
 
         # The setter checks this too, but `use_arrays`, `use_distributions`, or `selective_use`
@@ -324,37 +330,49 @@ class FastScoresOnlyMultiLCA(IterativeSolverMixin, MultiLCA, FastSupplyArraysMix
                 "The adjoint direction doesn't support `use_arrays` or `use_distributions` yet"
             )
 
-    def _use_iterative(self) -> bool:
+    def _use_iterative(self, demands: int) -> bool:
+        """Solve ``demands`` demands iteratively?"""
         if self.linear_solver == "auto":
-            return self._is_stochastic() and len(self.demand_keys) < self.iterative_demand_threshold
+            return self._is_stochastic() and demands < self.iterative_demand_threshold
         return self.linear_solver == "iterative"
 
     def calculate_supply_arrays(
         self, demands: Union[list[np.ndarray], sparse.spmatrix, sparse.sparray]
     ) -> np.ndarray:
         """Calculate supply arrays with dimensions ``[activities, demands]``, with the
-        direct or iterative solver; see ``linear_solver``."""
-        if self._use_iterative():
+        direct or iterative solver; see ``linear_solver``.
+
+        Only the object's own ``demand_matrix`` is warm-started; other demands don't use or
+        change ``guess``."""
+        if self._use_iterative(demands_count(demands)):
             return self._calculate_iterative(demands)
         return super().calculate_supply_arrays(demands)
 
     def _calculate_iterative(self, demands) -> np.ndarray:
         supply_array = np.zeros((self.technosphere_matrix.shape[0], demands_count(demands)))
-        guess = self.guess if self.use_guess else None
+        # Warm starts and failure counts belong to the object's own demands. Without new
+        # matrix values there is nothing to warm start, so don't keep a second copy of the
+        # supply array.
+        own = demands is getattr(self, "demand_matrix", None)
+        keep_guess = own and self.use_guess and self._is_stochastic()
+        guess = self.guess if keep_guess else None
         if guess is not None and guess.shape != supply_array.shape:
-            # Other demands, or a technosphere matrix of another shape.
+            # A technosphere matrix of another shape.
             guess = None
 
         index = 0
-        for chunk in self._demand_chunks(demands, self.chunk_size):
-            for demand in chunk.T:
-                x0 = None if guess is None else np.array(guess[:, index])
-                supply_array[:, index] = self.solve_with_iterative_strategy(
-                    np.ascontiguousarray(demand), x0
-                )
-                index += 1
+        # A draw which the iterative stages can't solve would otherwise be factorized
+        # again for every demand.
+        with self._shared_direct_factorization():
+            for chunk in self._demand_chunks(demands, self.chunk_size):
+                for demand in chunk.T:
+                    x0 = None if guess is None else np.array(guess[:, index])
+                    supply_array[:, index] = self.solve_with_iterative_strategy(
+                        np.ascontiguousarray(demand), x0, key=index if own else None
+                    )
+                    index += 1
 
-        if self.use_guess:
+        if keep_guess:
             self.guess = supply_array.copy()
         return supply_array
 

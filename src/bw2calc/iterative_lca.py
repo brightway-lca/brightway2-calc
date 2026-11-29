@@ -3,8 +3,9 @@ import logging
 import time
 import warnings
 import weakref
-from collections import Counter
-from typing import Callable, Optional, Union
+from collections import Counter, defaultdict
+from contextlib import contextmanager
+from typing import Callable, Hashable, Optional, Union
 
 import numpy as np
 import scipy.sparse as sps
@@ -41,6 +42,15 @@ class IterativeSolverMixin:
     STAGES = ("iterative", "fallback_iterative")
     JACOBI_PAIRINGS = ("auto", "reference", "diagonal")
     MIN_AUTO_TIME_LIMIT = 0.1
+
+    # Class-level defaults, for copies and unpickled objects; see `__getstate__`.
+    _cached_preconditioner = _UNBUILT
+    _reference_finalizer = None
+    _reference_matrix = None
+    _reference_solve = None
+    _reference_time = None
+    # State of `_shared_direct_factorization`, or `None` outside of it.
+    _direct_batch = None
 
     def __init__(
         self,
@@ -101,6 +111,24 @@ class IterativeSolverMixin:
         self.solver_stats = Counter()
         self._clear_reference()
 
+    def __getstate__(self) -> dict:
+        # The reference factorization can't be copied or pickled: its solve function is a
+        # closure, and with pypardiso a copy would share MKL memory which is freed when the
+        # original is garbage collected. Copies build their own reference on their first
+        # solve. The preconditioner is rebuilt from the matrix; `_UNBUILT` is compared by
+        # identity, which a copy doesn't keep, so use the class-level default instead.
+        state = super().__getstate__()
+        for attr in (
+            "_cached_preconditioner",
+            "_reference_finalizer",
+            "_reference_matrix",
+            "_reference_solve",
+            "_reference_time",
+            "_direct_batch",
+        ):
+            state.pop(attr, None)
+        return state
+
     def __next__(self) -> None:
         # Matrix values can change across iteration steps, so invalidate caches.
         self._clear_matrix_caches()
@@ -142,9 +170,11 @@ class IterativeSolverMixin:
         self._reference_matrix = None
         self._reference_solve = None
         self._reference_time = None
-        self._consecutive_failures = {stage: 0 for stage in self.STAGES}
-        # Solves skipped by each stage since it last failed.
-        self._skipped_solves = {stage: 0 for stage in self.STAGES}
+        # Both keyed by `(key, stage)`, where `key` is the `key` argument of
+        # `solve_with_iterative_strategy`: failures in a row of each stage, and solves
+        # skipped by each stage since it last failed.
+        self._consecutive_failures = defaultdict(int)
+        self._skipped_solves = defaultdict(int)
 
     def _prepare_matrix(self) -> None:
         # Sparse cleanup is done once per matrix, then reused.
@@ -348,7 +378,42 @@ class IterativeSolverMixin:
     def _direct_solve(self, demand: np.ndarray) -> np.ndarray:
         # Not `LCA.solve_linear_system`, which uses `self.solver` from
         # `lci(factorize=True)` if it exists, even if the matrix has been edited since.
-        return self._spsolve(self.technosphere_matrix, demand)
+        batch = self._direct_batch
+        if batch is None:
+            return self._spsolve(self.technosphere_matrix, demand)
+        if PYPARDISO:
+            # pypardiso keeps the factorization in the object's own solver, and reuses it
+            # for the same matrix; `_shared_direct_factorization` releases it.
+            batch["used"] = True
+            return self._spsolve(self.technosphere_matrix, demand)
+        if "solve" not in batch:
+            batch["solve"] = lu_solver(self.technosphere_matrix)
+        return batch["solve"](demand)
+
+    @contextmanager
+    def _shared_direct_factorization(self):
+        """Inside this context, direct fallback solves share one factorization of the
+        technosphere matrix, instead of factorizing it again for every demand. The matrix
+        mustn't change inside the context."""
+        self._direct_batch = {}
+        try:
+            yield
+        finally:
+            used = self._direct_batch.get("used")
+            self._direct_batch = None
+            if used:
+                self._release_direct_factorization()
+
+    def _release_direct_factorization(self) -> None:
+        if self._pardiso_solver is not None and self._reference_solve is not None:
+            # The direct solve left a factorization of this matrix in the object's own
+            # solver, next to the reference factorization. It is almost never reused:
+            # solves on the reference matrix use the reference factorization, and Monte
+            # Carlo moves on to a new matrix. `LCA.__next__` only frees its LU factors,
+            # so release all of it now; about 100 MB for ecoinvent.
+            _release_pardiso_solver(self._pardiso_solver)
+            # Nothing left for `_delete_solver_state` to release.
+            self._used_pypardiso = False
 
     def _run_stage(self, stage: str, matrix, demand, x0) -> Optional[np.ndarray]:
         """Run one iterative stage, and return its solution, or ``None`` on failure."""
@@ -413,7 +478,7 @@ class IterativeSolverMixin:
         )
         return None
 
-    def _stage_skipped(self, stage: str) -> bool:
+    def _stage_skipped(self, stage: str, key: Hashable = None) -> bool:
         # Without `iter_solver`, every changed matrix is solved directly, as before
         # `IterativeLCA` had a fallback stage.
         if not self.iter_solver:
@@ -424,14 +489,16 @@ class IterativeSolverMixin:
             return True
         if (
             self.max_consecutive_failures is None
-            or self._consecutive_failures[stage] < self.max_consecutive_failures
+            or self._consecutive_failures[key, stage] < self.max_consecutive_failures
         ):
             return False
         # Skipped stages can't succeed to reset their failure count, so try them again
         # from time to time; Monte Carlo samples can get easier again.
-        return self.retry_after is None or self._skipped_solves[stage] < self.retry_after
+        return self.retry_after is None or self._skipped_solves[key, stage] < self.retry_after
 
-    def _iterative_solve(self, demand: np.ndarray, x0: Optional[np.ndarray]) -> np.ndarray:
+    def _iterative_solve(
+        self, demand: np.ndarray, x0: Optional[np.ndarray], key: Hashable = None
+    ) -> np.ndarray:
         self._prepare_matrix()
         matrix = self._prepared_technosphere_matrix
         if x0 is not None and x0.shape != demand.shape:
@@ -439,47 +506,45 @@ class IterativeSolverMixin:
             x0 = None
 
         for stage in self.STAGES:
-            if self._stage_skipped(stage):
-                self._skipped_solves[stage] += 1
+            if self._stage_skipped(stage, key):
+                self._skipped_solves[key, stage] += 1
                 continue
             with _single_threaded_openblas():
                 solution = self._run_stage(stage, matrix, demand, x0)
-            self._skipped_solves[stage] = 0
+            self._skipped_solves[key, stage] = 0
             if solution is not None:
-                self._consecutive_failures[stage] = 0
+                self._consecutive_failures[key, stage] = 0
                 self.solver_stats[stage] += 1
                 return solution
-            self._consecutive_failures[stage] += 1
-            if self._stage_skipped(stage):
+            self._consecutive_failures[key, stage] += 1
+            if self._stage_skipped(stage, key):
                 logger.info(
                     "Iterative stage %s failed %s times in a row; skipping it for %s solves",
                     stage,
-                    self._consecutive_failures[stage],
+                    self._consecutive_failures[key, stage],
                     "all further" if self.retry_after is None else self.retry_after,
                 )
 
         self.solver_stats["direct"] += 1
         solution = self._direct_solve(demand)
-        if self._pardiso_solver is not None and self._reference_solve is not None:
-            # The direct solve left a factorization of this matrix in the object's own
-            # solver, next to the reference factorization. It is almost never reused:
-            # solves on the reference matrix use the reference factorization, and Monte
-            # Carlo moves on to a new matrix. `LCA.__next__` only frees its LU factors,
-            # so release all of it now; about 100 MB for ecoinvent.
-            _release_pardiso_solver(self._pardiso_solver)
-            # Nothing left for `_delete_solver_state` to release.
-            self._used_pypardiso = False
+        if self._direct_batch is None:
+            self._release_direct_factorization()
         return solution
 
     def solve_with_iterative_strategy(
-        self, demand: np.ndarray, x0: Optional[np.ndarray] = None
+        self, demand: np.ndarray, x0: Optional[np.ndarray] = None, key: Hashable = None
     ) -> np.ndarray:
         """Solve ``A x = demand`` for the current technosphere matrix.
 
         The first solve is direct and keeps its factorization as the reference (with
         ``direct_first_solve``); solves on the reference matrix use it, and solves on a
         changed matrix go through the iterative stages, starting from ``x0`` if given.
-        See :class:`IterativeLCA` for the stages and checks."""
+        See :class:`IterativeLCA` for the stages and checks.
+
+        ``key`` names the series of solves this one belongs to, e.g. the index of the
+        demand when several demands are solved in each Monte Carlo iteration. Failures in
+        a row, and the solves an iterative stage is skipped for, are counted per ``key``,
+        so that a hard demand is skipped without the easy ones resetting its count."""
         if self._reference_solve is None and self.direct_first_solve:
             solution = self._build_reference(demand)
             self.solver_stats["reference"] += 1
@@ -487,7 +552,7 @@ class IterativeSolverMixin:
             solution = self._reference_solve(demand)
             self.solver_stats["reference"] += 1
         else:
-            solution = self._iterative_solve(demand, x0)
+            solution = self._iterative_solve(demand, x0, key)
 
         # Match return conventions used elsewhere in bw2calc.
         solution = np.asarray(solution)
