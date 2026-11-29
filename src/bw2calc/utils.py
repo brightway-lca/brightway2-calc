@@ -11,7 +11,12 @@ from scipy import sparse
 from scipy.sparse.linalg import splu
 
 from bw2calc import UMFPACK
-from bw2calc.errors import InconsistentGlobalIndex, InvalidReferenceFlags, UnknownIndicesArray
+from bw2calc.errors import (
+    InconsistentGlobalIndex,
+    InvalidReferenceFlags,
+    SharedIndicesArray,
+    UnknownIndicesArray,
+)
 
 
 def get_seed(seed=None):
@@ -65,7 +70,13 @@ class GlobalIndexFilter:
     by a filtered package. An array which was not registered raises ``UnknownIndicesArray``,
     instead of being used unfiltered, which would add regionalized factors to the global ones.
     This happens to a group whose indices ``matrix_utils`` copies first (with ``transpose``,
-    which characterization matrices don't use)."""
+    which characterization matrices don't use).
+
+    Groups which share one indices array object (possible only for datapackages built in
+    memory from the same array; arrays loaded from disk are separate objects) can't be told
+    apart. Registering such an array again with a different ``global_index`` raises
+    ``SharedIndicesArray``; registering it again with the same value (e.g. the same package
+    twice) is fine."""
 
     def __init__(self, matrix: str = "characterization_matrix"):
         self.matrix = matrix
@@ -84,9 +95,19 @@ class GlobalIndexFilter:
             .resources
         ):
             array, _ = package.get_resource(resource["name"])
+            global_index = resource.get("global_index")
             if id(array) not in self.by_array:
                 self.arrays.append(array)
-            self.by_array[id(array)] = resource.get("global_index")
+                self.by_array[id(array)] = global_index
+            elif self.by_array[id(array)] != global_index:
+                raise SharedIndicesArray(
+                    f"Resource `{resource['name']}` of `{self.matrix}` has `global_index` "
+                    f"{global_index}, but its indices array is the same object as that of a "
+                    f"group with `global_index` {self.by_array[id(array)]}. The filter finds "
+                    "a group by its indices array, so it can't filter these groups with "
+                    "their own values. Give each datapackage its own indices array, e.g. "
+                    "`indices_array=indices.copy()`."
+                )
 
     def through(self, packages: Iterable[bwp.DatapackageBase]) -> Iterator[bwp.DatapackageBase]:
         """Yield ``packages`` unchanged, after registering each one."""
