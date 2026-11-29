@@ -6,11 +6,6 @@ from scipy import sparse
 from bw2calc import PYPARDISO, UMFPACK
 from bw2calc.utils import lu_solver
 
-if PYPARDISO:
-    from pypardiso.pardiso_wrapper import PyPardisoSolver
-else:
-    PyPardisoSolver = None
-
 
 class FastSupplyArraysMixin:
     """Mixin class for `LCA` which allows for fast calculations of multiple inventories.
@@ -83,7 +78,11 @@ class FastSupplyArraysMixin:
 
         supply_arrays = []
 
-        solver = PyPardisoSolver()
+        # The object's own solver, not a new one per call: a new solver allocates MKL memory
+        # again in every Monte Carlo iteration, and its state, e.g. ``iparm[13]`` (the number
+        # of perturbed pivots, which shows a singular draw), is lost after the call.
+        # ``_delete_solver_state`` releases the factorization in ``next()``.
+        solver = self._own_pardiso_solver()
         solver.factorize(self.technosphere_matrix)
 
         for demand_chunk in self._demand_chunks(demands, self.chunk_size):

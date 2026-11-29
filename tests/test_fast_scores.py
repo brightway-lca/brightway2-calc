@@ -284,7 +284,7 @@ def test_calculation_with_different_chunk_sizes(
         # Mock the PyPardisoSolver and PYPARDISO flag
         with (
             patch("bw2calc.fast_supply_arrays.PYPARDISO", True),
-            patch("bw2calc.fast_supply_arrays.PyPardisoSolver", mock_pypardiso_solver),
+            patch("bw2calc.lca_base.PyPardisoSolver", mock_pypardiso_solver),
         ):
             result = fsmlca.calculate()
 
@@ -334,7 +334,7 @@ def test_calculation_with_normalization_and_weighting(
     # Mock the PyPardisoSolver
     with (
         patch("bw2calc.fast_supply_arrays.PYPARDISO", True),
-        patch("bw2calc.fast_supply_arrays.PyPardisoSolver", mock_pypardiso_solver),
+        patch("bw2calc.lca_base.PyPardisoSolver", mock_pypardiso_solver),
     ):
         result = fsmlca.calculate()
 

@@ -3,8 +3,9 @@ import logging
 import time
 import warnings
 import weakref
-from collections import Counter
-from typing import Callable, Optional, Union
+from collections import Counter, defaultdict
+from contextlib import contextmanager
+from typing import Callable, Hashable, Optional, Union
 
 import numpy as np
 import scipy.sparse as sps
@@ -26,305 +27,30 @@ logger = logging.getLogger("bw2calc")
 _UNBUILT = object()
 
 
-class IterativeLCA(LCA):
-    """Solve ``Ax=b`` using iterative techniques instead of
-    `LU factorization <http://en.wikipedia.org/wiki/LU_decomposition>`_.
+class IterativeSolverMixin:
+    """Iterative solving of the technosphere system, with a reference factorization,
+    forward error checks, and direct fallback.
 
-    Any solver with the signature of the ``scipy.sparse.linalg`` iterative solvers can be
-    used, i.e. ``solver(A, b, x0=..., rtol=..., atol=..., maxiter=..., M=..., callback=...)``
-    returning ``(solution, info)``. ``callback`` is called with any arguments in each
-    iteration, and is used for the time limit. The default is
-    `BiCGSTAB <https://en.wikipedia.org/wiki/Biconjugate_gradient_stabilized_method>`_
-    with a Jacobi preconditioner, which divides by the production amounts; see
-    `Jacobi preconditioner`_ below.
+    Shared by :class:`IterativeLCA` and :class:`~bw2calc.fast_scores.FastScoresOnlyMultiLCA`;
+    see :class:`IterativeLCA` for the solving strategy, the correctness checks, and the
+    parameters. Must come before an ``LCABase`` subclass in the bases, as it takes its own
+    keyword arguments in ``__init__``, and extends ``__next__`` and ``load_lci_data``.
 
-    Benchmarks and choice of default solver
-    ---------------------------------------
-
-    Monte Carlo on ecoinvent 3.10.1 cutoff (23,523 x 23,523, 293k nonzeros), demand 1 kWh
-    ``market for electricity, low voltage`` (CH), CML v4.8 GWP100, ``use_distributions=True``.
-    Apple M1 Max, Python 3.12, SciPy 1.18.1, scikit-umfpack. pypardiso isn't available on
-    ARM, so the direct baseline is UMFPACK; on x86 with pypardiso the speedups will be
-    smaller. See https://github.com/brightway-lca/brightway2-calc/pull/161.
-
-    Full Monte Carlo iterations (30 iterations, each including about 65 ms of sampling and
-    matrix rebuilding):
-
-    ==============================================  ===============  ====================
-    Class                                           ms / iteration   Max rel. score diff.
-    ==============================================  ===============  ====================
-    ``LCA`` (UMFPACK)                               387              --
-    ``JacobiGMRESLCA``                              153              9e-7
-    BiCGSTAB + Jacobi, warm start, residual check   84               3e-7
-    ==============================================  ===============  ====================
-
-    Solve time only (median over 20 Monte Carlo technosphere matrices, ``rtol=1e-8``,
-    errors are the maximum over the samples relative to UMFPACK):
-
-    ============================================  ==========  ============  ===============
-    Solver                                        ms / solve  Rel. error x  Rel. score err.
-    ============================================  ==========  ============  ===============
-    UMFPACK ``spsolve`` (CSR input)               350         --            --
-    GMRES + Jacobi, no ``x0``                     126         3e-8          7e-7
-    GMRES + Jacobi, ``x0`` = static solution      95          4e-8          7e-7
-    LGMRES + Jacobi, ``x0`` = static              100         2e-8          3e-7
-    GCROT(m,k) + Jacobi, ``x0`` = static          122         3e-8          7e-7
-    **BiCGSTAB + Jacobi, x0 = static**            **33**      2e-8          3e-7
-    TFQMR + Jacobi, ``x0`` = static               40          **2e-1**      **5e-2**
-    GMRES, preconditioner = static LU             136         9e-8          1e-6
-    BiCGSTAB, preconditioner = static LU          118         1e-7          1e-6
-    Plain iteration with static LU                103         1e-7          1e-6
-    GMRES / BiCGSTAB + static ``spilu``           26k--99k    --            no convergence
-    PETSc BiCGSTAB + ILU(0)                       32          1e-8          1e-7
-    PETSc BiCGSTAB + Jacobi                       36          2e-8          3e-7
-    ============================================  ==========  ============  ===============
-
-    * BiCGSTAB + Jacobi is about 10x faster than UMFPACK per solve, and about 3x faster
-      than GMRES + Jacobi. BiCGSTAB does fixed work per iteration (two matrix-vector
-      products, constant memory), while GMRES orthogonalizes against a growing basis, has
-      to restart, and runs a Python-level inner loop in SciPy.
-    * Jacobi suits the technosphere matrix: dividing by the production amounts on the
-      diagonal gives ``D^-1 A = I - T'`` with the eigenvalues of ``T'`` well inside the
-      unit circle, so Krylov methods converge in a few dozen iterations. It costs one
-      elementwise division per iteration and is trivially rebuilt for every sample.
-    * Warm starts help only modestly (about 25% for GMRES). Monte Carlo matrices differ a
-      lot from the static one, but the static solution is only about 4% from each sampled
-      solution, so a good ``x0`` saves just the first few iterations.
-    * Reusing the static LU as a preconditioner converges in 3-4 iterations, but each
-      application costs two triangular solves (about 27 ms). Static ``spilu`` is singular
-      or useless. Subspace recycling (LGMRES, GCROT(m,k)) gave no gain.
-    * PETSc is marginally faster, but a heavy dependency for about 1 ms per solve.
-    * Not yet checked: other databases, and ``rtol`` / ``restart`` sweeps.
-
-    x86 + pypardiso
-    ---------------
-
-    Full Monte Carlo iterations (median of 50) on an AMD Ryzen 9 5950X (16 cores),
-    pypardiso 0.4.7, same demand and method as above, with the solving strategy and
-    checks below (``JacobiGMRESLCA`` with ``direct_first_solve=True``). "4 threads" is
-    ``MKL_NUM_THREADS=OMP_NUM_THREADS=4``; "no limit" lets MKL use 16 threads:
-
-    ==========  ==========  ===================  ================  ==================
-    ecoinvent   Threads     ``LCA`` (pypardiso)  ``IterativeLCA``  ``JacobiGMRESLCA``
-    ==========  ==========  ===================  ================  ==================
-    3.10        4           416 ms               74 ms (5.6x)      86 ms (4.8x)
-    3.10        no limit    326 ms               79 ms (4.1x)      92 ms (3.5x)
-    3.12        4           584 ms               92 ms (6.3x)      104 ms (5.6x)
-    3.12        no limit    428 ms               95 ms (4.5x)      109 ms (3.9x)
-    ==========  ==========  ===================  ================  ==================
-
-    Scores match ``LCA`` to within 1e-6 (``IterativeLCA``) and 1e-5 (``JacobiGMRESLCA``).
-    Monte Carlo for eight ill-conditioned demands with strong waste, recycling, or
-    construction loops gave similar speedups and scores within 1e-6, all solved
-    iteratively; for two nuclear construction demands on 3.12, GMRES failed and the
-    fallback stage took over (about 280 ms per iteration). New demands on an unchanged
-    matrix take the same time as ``LCA``, 11-14 ms.
-
-    Solving strategy
-    ----------------
-
-    The first solve is direct, and its factorization of the technosphere matrix is kept as
-    the *reference factorization*. Each later solve then works through these stages:
-
-    #. If the technosphere matrix is still the reference matrix, e.g. for a new demand on
-       the same system, solve directly with the reference factorization. This is as fast
-       as ``LCA``, and much faster than any iterative solver.
-    #. Otherwise, run ``iter_solver`` (BiCGSTAB with a Jacobi preconditioner by default).
-    #. If that fails, run ``fallback_solver`` (BiCGSTAB by default), preconditioned with
-       the reference factorization. Each iteration costs two solves with the reference
-       factorization, but it converges in a few iterations, even for ill-conditioned
-       demands, as long as the matrix is close to the reference, as in Monte Carlo.
-    #. If that fails too, solve directly with a new factorization.
-
-    Each iterative stage stops after ``time_limit`` seconds; by default, the time the
-    first direct solve took (at least 0.1 s), as after that a direct solve would have been
-    faster. After
-    ``max_consecutive_failures`` failures in a row, a stage is skipped for the next
-    ``retry_after`` solves, and then tried again; if it fails again, it is skipped again.
-    In Monte Carlo, a run of hard samples then doesn't turn a stage off for all later
-    samples. ``solver_stats`` counts how many solves each stage did.
-
-    With pypardiso, the reference factorization has its own ``PyPardisoSolver``, separate
-    from the object's solver for direct solves, so direct solves don't replace it. Its
-    memory is released when new matrices are loaded, or when the object is garbage
-    collected. The factorization a direct fallback leaves in the object's solver is
-    released right after the solve, so that only the reference factorization stays in
-    memory.
-
-    Correctness checks
-    ------------------
-
-    Convergence flags can't be trusted: TFQMR reported ``info == 0`` with a solution 20%
-    off, and BiCGSTAB can break down (``info < 0``), stagnate, or return non-finite values.
-
-    A small residual isn't enough either. For demands with strong waste or recycling
-    loops, the technosphere matrix is ill-conditioned, and a relative residual
-    ``||Ax - b|| / ||b||`` of 1e-8 was compatible with a solution 20% off (GMRES,
-    ``market for waste polystyrene``, ecoinvent 3.12). It also goes the other way: for
-    some construction demands, even the direct solution has a relative residual above
-    1e-7, so a residual check rejects correct iterative solutions.
-
-    Each iterative solution is therefore checked by estimating its relative forward error
-    with the reference factorization, ``||A0^-1 (b - Ax)|| / ||x||``, where ``A0`` is the
-    reference matrix. ``A0^-1`` amplifies the residual in the same directions as
-    ``A^-1``, so this tracks the true error closely as long as ``A`` is close to ``A0``:
-    within about 2x over 80 Monte Carlo solves on ecoinvent 3.12. It costs one solve with
-    the reference factorization. Solutions with an estimated error above ``max_error`` are
-    rejected, and solutions below it are accepted even if the solver reports that it didn't
-    converge; if the time limit stops the solver, its last iterate is checked. Without a
-    reference factorization (``direct_first_solve=False``), or with ``max_error=None``,
-    the true residual is checked against
-    ``residual_factor * max(rtol * ||b||, atol)`` instead.
-
-    Every rejected solution is logged as a debug message on the ``bw2calc`` logger.
-
-    Jacobi preconditioner
-    ---------------------
-
-    Scaling each activity to one unit of its reference product turns the technosphere
-    matrix into ``I - T``, with the inputs per unit of output in ``T``, and eigenvalues
-    well inside the unit circle. The preconditioner therefore divides by the *production
-    pivots* ``A[p(j), j]``, where ``p(j)`` is the row of the reference product of activity
-    column ``j``: ``(M r)[j] = r[p(j)] / A[p(j), j]``. This is Jacobi preconditioning after
-    the row permutation ``p``; nothing is reordered, each application is one gather and
-    one multiplication.
-
-    ``p`` comes from the reference exchange flags in the datapackages (bw_processing's
-    ``reference_array``). For databases where processes and their products share an id,
-    ``p(j) = j``, and this is the plain diagonal. For databases with separate product
-    nodes, product rows are numbered independently of activity columns, so the diagonal
-    holds arbitrary entries, often zeros, and only the pivot map gives a useful
-    preconditioner. Permuting rows doesn't change the solution, so a wrong pairing only
-    costs speed, never correctness.
-
-    The preconditioner doesn't rescale anything. The solver uses ``M`` only to choose its
-    search directions (in SciPy's BiCGSTAB: ``phat = M @ p``, then ``x += alpha * phat``),
-    so the iterate ``x`` is always the supply in the original units, and every product
-    with ``A`` uses the unscaled technosphere matrix. ``technosphere_matrix`` and
-    ``biosphere_matrix`` are never changed, and ``supply_array``, the inventory ``B @ x``,
-    and the impact assessment are calculated as for :class:`~bw2calc.lca.LCA`. A change of
-    variables ``x = D^-1 y`` would need ``B D^-1`` (or converting ``y`` back to ``x``), but
-    none is made. The forward error check also uses the original ``A``, so a poor ``M``
-    can make a stage slower or fail, but can't make it accept a wrong solution.
-
-    ``jacobi_pairing`` chooses how ``p`` is found:
-
-    * ``"auto"`` (default): from the reference exchange flags, if they pair every column
-      with exactly one row, and every row with exactly one column. Otherwise, e.g. for
-      datapackages without flags, the diagonal is used. Missing flags give a warning to
-      update bw2data; if flags exist but can't be used, the reason is
-      logged at INFO level.
-    * ``"reference"``: from the flags, raising
-      :class:`~bw2calc.errors.InvalidReferenceFlags` if they can't be used.
-    * ``"diagonal"``: always the diagonal, ignoring the flags.
-
-    In Monte Carlo, ``p`` and the pivot values are handled separately:
-
-    #. ``load_lci_data()`` builds the matrices and clears ``p``.
-    #. The first solve is direct, and keeps the reference factorization. No preconditioner
-       is built.
-    #. ``next()`` draws new values into the same matrix structure. The prepared matrix
-       copy and the cached preconditioner are discarded; ``p`` is kept, as Monte Carlo
-       changes values, not structure. ``p`` is only rebuilt if ``technosphere_matrix`` is
-       replaced by a matrix of another shape, which the flags then usually don't fit, so
-       the diagonal is used.
-    #. The iterative stage makes a prepared copy of the sampled matrix, builds ``p`` from
-       the flags if this is the first time, and reads this sample's production amounts
-       ``A[p(j), j]``. Production amounts can be uncertain, so they are read from every
-       sample. BiCGSTAB then solves the sampled system with this ``M``, starting from the
-       previous solution, and the result goes through the forward error check and, if
-       needed, the fallback stages as usual.
-    #. Further demands on the same sample reuse the cached ``M``.
-
-    If a pivot is zero or not finite, e.g. a sampled production amount of zero, which is
-    removed from the prepared copy, that sample's iterative stage runs without a
-    preconditioner. ``preconditioner_source`` tells which preconditioner the last run of
-    the iterative stage used: ``"production_pivots"``, ``"diagonal"``, or ``None``. It is
-    set when the stage runs, so it keeps its value while the stage is skipped, and
-    calling ``build_preconditioner()`` doesn't change it.
-
-    Monte Carlo on BAFU 2026 v1 (11,947 x 11,947, 114k nonzeros), demand 1 kWh
-    ``Electricity, low voltage, at grid`` (CH), 30 iterations, Apple M1 Max, no
-    scikit-umfpack. "Separate products" gives the product rows ids which sort
-    independently of the process ids, as separate ``product`` nodes do; this leaves
-    11,939 zeros on the diagonal:
-
-    =================  ==================  ==============  ==========  ===================
-    Product ids        Preconditioner      ms / iteration  Iterations  Stage
-    =================  ==================  ==============  ==========  ===================
-    Shared             -- (``LCA``)        200             --          --
-    Shared             Diagonal            43              20          iterative
-    Shared             Production pivots   42              20          iterative
-    Separate products  -- (``LCA``)        183             --          --
-    Separate products  None (zero diag.)   122             1000        fallback_iterative
-    Separate products  Production pivots   44              20          iterative
-    =================  ==================  ==============  ==========  ===================
-
-    With the diagonal, the zeros left the iterative stage without a preconditioner, so it
-    ran to ``maxiter`` and the fallback stage solved every sample. Supply arrays were
-    within 2e-8 of ``LCA`` in all cases.
-
-    Warm starts
-    -----------
-
-    With ``use_guess=True``, the previous solution is used as the initial guess ``x0`` for
-    the next iterative solve.
-
-    Subclasses can change the preconditioner by overriding :meth:`build_preconditioner`
-    (return ``None`` for no preconditioning), and add solver arguments by overriding
-    :meth:`solver_kwargs`.
-
-    :param demand: Functional unit mapping passed through to :class:`bw2calc.lca.LCA`.
-    :type demand: dict
-    :param data_objs: Datapackages passed through to :class:`bw2calc.lca.LCA`.
-    :type data_objs: iterable
-    :param iter_solver: Iterative solver function. Defaults to
-        :func:`scipy.sparse.linalg.bicgstab`. ``None`` or ``False`` turns off iterative
-        solving: changed matrices are always solved directly.
-    :type iter_solver: callable or None
-    :param rtol: Relative tolerance for convergence.
-    :type rtol: float
-    :param atol: Absolute tolerance floor for convergence.
-    :type atol: float
-    :param maxiter: Maximum number of solver iterations.
-    :type maxiter: int or None
-    :param use_guess: If ``True``, use the previous solution as ``x0`` for the next solve.
-    :type use_guess: bool
-    :param direct_first_solve: If ``True``, solve the first system directly and keep its
-        factorization as the reference factorization. If ``False``, there is no reference
-        factorization: every solve is iterative, solutions are checked by their residual,
-        and failures go straight to the direct solver.
-    :type direct_first_solve: bool
-    :param residual_factor: Slack factor for the residual check, used when there is no
-        forward error check.
-    :type residual_factor: float
-    :param max_error: Maximum estimated relative forward error of an iterative solution.
-        ``None`` checks the residual instead.
-    :type max_error: float or None
-    :param time_limit: Time limit in seconds for each iterative stage. ``"auto"`` uses the
-        time of the first direct solve, at least 0.1 s, or no limit without one. ``None``
-        means no limit.
-    :type time_limit: float, str, or None
-    :param fallback_solver: Iterative solver preconditioned with the reference
-        factorization, used when ``iter_solver`` fails. Defaults to
-        :func:`scipy.sparse.linalg.bicgstab`. ``None`` turns off the fallback stage.
-    :type fallback_solver: callable or None
-    :param fallback_maxiter: Maximum number of iterations for ``fallback_solver``.
-    :type fallback_maxiter: int or None
-    :param max_consecutive_failures: Skip an iterative stage after this many failures in a
-        row. ``None`` never skips a stage.
-    :type max_consecutive_failures: int or None
-    :param retry_after: Number of solves a failing stage is skipped for before it is tried
-        again. ``None`` skips it until new matrices are loaded.
-    :type retry_after: int or None
-    :param jacobi_pairing: How the Jacobi preconditioner pairs activity columns with
-        product rows: ``"auto"``, ``"reference"``, or ``"diagonal"``; see above.
-    :type jacobi_pairing: str
+    :meth:`solve_with_iterative_strategy` solves one demand, with an optional warm start.
     """
 
     STAGES = ("iterative", "fallback_iterative")
     JACOBI_PAIRINGS = ("auto", "reference", "diagonal")
     MIN_AUTO_TIME_LIMIT = 0.1
+
+    # Class-level defaults, for copies and unpickled objects; see `__getstate__`.
+    _cached_preconditioner = _UNBUILT
+    _reference_finalizer = None
+    _reference_matrix = None
+    _reference_solve = None
+    _reference_time = None
+    # State of `_shared_direct_factorization`, or `None` outside of it.
+    _direct_batch = None
 
     def __init__(
         self,
@@ -377,12 +103,31 @@ class IterativeLCA(LCA):
         # Cache the preconditioner to avoid rebuilding between solves. `None` is cached
         # too: a sample with a zero pivot has no preconditioner for any of its demands.
         self._cached_preconditioner = _UNBUILT
-        # Last solution vector, used as warm start when `use_guess=True`.
+        # Last solution, used as warm start when `use_guess=True`: a vector, or an array
+        # with one column per demand in `FastScoresOnlyMultiLCA`.
         self.guess = None
         # Number of solves done by each stage: "reference", "iterative",
         # "fallback_iterative", and "direct".
         self.solver_stats = Counter()
         self._clear_reference()
+
+    def __getstate__(self) -> dict:
+        # The reference factorization can't be copied or pickled: its solve function is a
+        # closure, and with pypardiso a copy would share MKL memory which is freed when the
+        # original is garbage collected. Copies build their own reference on their first
+        # solve. The preconditioner is rebuilt from the matrix; `_UNBUILT` is compared by
+        # identity, which a copy doesn't keep, so use the class-level default instead.
+        state = super().__getstate__()
+        for attr in (
+            "_cached_preconditioner",
+            "_reference_finalizer",
+            "_reference_matrix",
+            "_reference_solve",
+            "_reference_time",
+            "_direct_batch",
+        ):
+            state.pop(attr, None)
+        return state
 
     def __next__(self) -> None:
         # Matrix values can change across iteration steps, so invalidate caches.
@@ -425,9 +170,11 @@ class IterativeLCA(LCA):
         self._reference_matrix = None
         self._reference_solve = None
         self._reference_time = None
-        self._consecutive_failures = {stage: 0 for stage in self.STAGES}
-        # Solves skipped by each stage since it last failed.
-        self._skipped_solves = {stage: 0 for stage in self.STAGES}
+        # Both keyed by `(key, stage)`, where `key` is the `key` argument of
+        # `solve_with_iterative_strategy`: failures in a row of each stage, and solves
+        # skipped by each stage since it last failed.
+        self._consecutive_failures = defaultdict(int)
+        self._skipped_solves = defaultdict(int)
 
     def _prepare_matrix(self) -> None:
         # Sparse cleanup is done once per matrix, then reused.
@@ -631,7 +378,42 @@ class IterativeLCA(LCA):
     def _direct_solve(self, demand: np.ndarray) -> np.ndarray:
         # Not `LCA.solve_linear_system`, which uses `self.solver` from
         # `lci(factorize=True)` if it exists, even if the matrix has been edited since.
-        return self._spsolve(self.technosphere_matrix, demand)
+        batch = self._direct_batch
+        if batch is None:
+            return self._spsolve(self.technosphere_matrix, demand)
+        if PYPARDISO:
+            # pypardiso keeps the factorization in the object's own solver, and reuses it
+            # for the same matrix; `_shared_direct_factorization` releases it.
+            batch["used"] = True
+            return self._spsolve(self.technosphere_matrix, demand)
+        if "solve" not in batch:
+            batch["solve"] = lu_solver(self.technosphere_matrix)
+        return batch["solve"](demand)
+
+    @contextmanager
+    def _shared_direct_factorization(self):
+        """Inside this context, direct fallback solves share one factorization of the
+        technosphere matrix, instead of factorizing it again for every demand. The matrix
+        mustn't change inside the context."""
+        self._direct_batch = {}
+        try:
+            yield
+        finally:
+            used = self._direct_batch.get("used")
+            self._direct_batch = None
+            if used:
+                self._release_direct_factorization()
+
+    def _release_direct_factorization(self) -> None:
+        if self._pardiso_solver is not None and self._reference_solve is not None:
+            # The direct solve left a factorization of this matrix in the object's own
+            # solver, next to the reference factorization. It is almost never reused:
+            # solves on the reference matrix use the reference factorization, and Monte
+            # Carlo moves on to a new matrix. `LCA.__next__` only frees its LU factors,
+            # so release all of it now; about 100 MB for ecoinvent.
+            _release_pardiso_solver(self._pardiso_solver)
+            # Nothing left for `_delete_solver_state` to release.
+            self._used_pypardiso = False
 
     def _run_stage(self, stage: str, matrix, demand, x0) -> Optional[np.ndarray]:
         """Run one iterative stage, and return its solution, or ``None`` on failure."""
@@ -696,7 +478,7 @@ class IterativeLCA(LCA):
         )
         return None
 
-    def _stage_skipped(self, stage: str) -> bool:
+    def _stage_skipped(self, stage: str, key: Hashable = None) -> bool:
         # Without `iter_solver`, every changed matrix is solved directly, as before
         # `IterativeLCA` had a fallback stage.
         if not self.iter_solver:
@@ -707,58 +489,62 @@ class IterativeLCA(LCA):
             return True
         if (
             self.max_consecutive_failures is None
-            or self._consecutive_failures[stage] < self.max_consecutive_failures
+            or self._consecutive_failures[key, stage] < self.max_consecutive_failures
         ):
             return False
         # Skipped stages can't succeed to reset their failure count, so try them again
         # from time to time; Monte Carlo samples can get easier again.
-        return self.retry_after is None or self._skipped_solves[stage] < self.retry_after
+        return self.retry_after is None or self._skipped_solves[key, stage] < self.retry_after
 
-    def _iterative_solve(self, demand: np.ndarray) -> np.ndarray:
+    def _iterative_solve(
+        self, demand: np.ndarray, x0: Optional[np.ndarray], key: Hashable = None
+    ) -> np.ndarray:
         self._prepare_matrix()
         matrix = self._prepared_technosphere_matrix
-        x0 = self.guess if self.use_guess else None
         if x0 is not None and x0.shape != demand.shape:
             # `technosphere_matrix` was replaced by a matrix of another shape.
             x0 = None
 
         for stage in self.STAGES:
-            if self._stage_skipped(stage):
-                self._skipped_solves[stage] += 1
+            if self._stage_skipped(stage, key):
+                self._skipped_solves[key, stage] += 1
                 continue
             with _single_threaded_openblas():
                 solution = self._run_stage(stage, matrix, demand, x0)
-            self._skipped_solves[stage] = 0
+            self._skipped_solves[key, stage] = 0
             if solution is not None:
-                self._consecutive_failures[stage] = 0
+                self._consecutive_failures[key, stage] = 0
                 self.solver_stats[stage] += 1
                 return solution
-            self._consecutive_failures[stage] += 1
-            if self._stage_skipped(stage):
+            self._consecutive_failures[key, stage] += 1
+            if self._stage_skipped(stage, key):
                 logger.info(
                     "Iterative stage %s failed %s times in a row; skipping it for %s solves",
                     stage,
-                    self._consecutive_failures[stage],
+                    self._consecutive_failures[key, stage],
                     "all further" if self.retry_after is None else self.retry_after,
                 )
 
         self.solver_stats["direct"] += 1
         solution = self._direct_solve(demand)
-        if self._pardiso_solver is not None and self._reference_solve is not None:
-            # The direct solve left a factorization of this matrix in the object's own
-            # solver, next to the reference factorization. It is almost never reused:
-            # solves on the reference matrix use the reference factorization, and Monte
-            # Carlo moves on to a new matrix. `LCA.__next__` only frees its LU factors,
-            # so release all of it now; about 100 MB for ecoinvent.
-            _release_pardiso_solver(self._pardiso_solver)
-            # Nothing left for `_delete_solver_state` to release.
-            self._used_pypardiso = False
+        if self._direct_batch is None:
+            self._release_direct_factorization()
         return solution
 
-    def solve_linear_system(self, demand: Optional[np.ndarray] = None) -> np.ndarray:
-        if demand is None:
-            demand = self.demand_array
+    def solve_with_iterative_strategy(
+        self, demand: np.ndarray, x0: Optional[np.ndarray] = None, key: Hashable = None
+    ) -> np.ndarray:
+        """Solve ``A x = demand`` for the current technosphere matrix.
 
+        The first solve is direct and keeps its factorization as the reference (with
+        ``direct_first_solve``); solves on the reference matrix use it, and solves on a
+        changed matrix go through the iterative stages, starting from ``x0`` if given.
+        See :class:`IterativeLCA` for the stages and checks.
+
+        ``key`` names the series of solves this one belongs to, e.g. the index of the
+        demand when several demands are solved in each Monte Carlo iteration. Failures in
+        a row, and the solves an iterative stage is skipped for, are counted per ``key``,
+        so that a hard demand is skipped without the easy ones resetting its count."""
         if self._reference_solve is None and self.direct_first_solve:
             solution = self._build_reference(demand)
             self.solver_stats["reference"] += 1
@@ -766,12 +552,332 @@ class IterativeLCA(LCA):
             solution = self._reference_solve(demand)
             self.solver_stats["reference"] += 1
         else:
-            solution = self._iterative_solve(demand)
+            solution = self._iterative_solve(demand, x0, key)
 
         # Match return conventions used elsewhere in bw2calc.
         solution = np.asarray(solution)
         if not solution.shape:
             solution = solution.reshape((1,))
+        return solution
+
+    def reset_reference(self) -> None:
+        """Drop the reference factorization, and release its memory.
+
+        With ``direct_first_solve``, the next solve is direct, and its factorization
+        becomes the new reference. Call this after a Monte Carlo draw which you reject,
+        e.g. a singular or implausible sample, if it was solved directly and became the
+        reference: later samples are checked against, and preconditioned with, the
+        reference, so it should be a typical one. Also resets the failure counts of the
+        iterative stages."""
+        self._clear_reference()
+
+
+class IterativeLCA(IterativeSolverMixin, LCA):
+    """Solve ``Ax=b`` using iterative techniques instead of
+    `LU factorization <http://en.wikipedia.org/wiki/LU_decomposition>`_.
+
+    Any solver with the signature of the ``scipy.sparse.linalg`` iterative solvers can be
+    used, i.e. ``solver(A, b, x0=..., rtol=..., atol=..., maxiter=..., M=..., callback=...)``
+    returning ``(solution, info)``. ``callback`` is called with any arguments in each
+    iteration, and is used for the time limit. The default is
+    `BiCGSTAB <https://en.wikipedia.org/wiki/Biconjugate_gradient_stabilized_method>`_
+    with a Jacobi preconditioner, which divides by the production amounts; see
+    `Jacobi preconditioner`_ below.
+
+    Benchmarks and choice of default solver
+    ---------------------------------------
+
+    Monte Carlo on ecoinvent 3.10.1 cutoff (23,523 x 23,523, 293k nonzeros), demand 1 kWh
+    ``market for electricity, low voltage`` (CH), CML v4.8 GWP100, ``use_distributions=True``.
+    Apple M1 Max, Python 3.12, SciPy 1.18.1, scikit-umfpack. pypardiso isn't available on
+    ARM, so the direct baseline is UMFPACK; on x86 with pypardiso the speedups will be
+    smaller. See https://github.com/brightway-lca/brightway2-calc/pull/161.
+
+    Full Monte Carlo iterations (30 iterations, each including about 65 ms of sampling and
+    matrix rebuilding):
+
+    ==============================================  ===============  ====================
+    Class                                           ms / iteration   Max rel. score diff.
+    ==============================================  ===============  ====================
+    ``LCA`` (UMFPACK)                               387              --
+    ``JacobiGMRESLCA``                              153              9e-7
+    BiCGSTAB + Jacobi, warm start, residual check   84               3e-7
+    ==============================================  ===============  ====================
+
+    Solve time only (median over 20 Monte Carlo technosphere matrices, ``rtol=1e-8``,
+    errors are the maximum over the samples relative to UMFPACK):
+
+    ============================================  ==========  ============  ===============
+    Solver                                        ms / solve  Rel. error x  Rel. score err.
+    ============================================  ==========  ============  ===============
+    UMFPACK ``spsolve`` (CSR input)               350         --            --
+    GMRES + Jacobi, no ``x0``                     126         3e-8          7e-7
+    GMRES + Jacobi, ``x0`` = static solution      95          4e-8          7e-7
+    LGMRES + Jacobi, ``x0`` = static              100         2e-8          3e-7
+    GCROT(m,k) + Jacobi, ``x0`` = static          122         3e-8          7e-7
+    **BiCGSTAB + Jacobi, x0 = static**            **33**      2e-8          3e-7
+    TFQMR + Jacobi, ``x0`` = static               40          **2e-1**      **5e-2**
+    GMRES, preconditioner = static LU             136         9e-8          1e-6
+    BiCGSTAB, preconditioner = static LU          118         1e-7          1e-6
+    Plain iteration with static LU                103         1e-7          1e-6
+    GMRES / BiCGSTAB + static ``spilu``           26k--99k    --            no convergence
+    PETSc BiCGSTAB + ILU(0)                       32          1e-8          1e-7
+    PETSc BiCGSTAB + Jacobi                       36          2e-8          3e-7
+    ============================================  ==========  ============  ===============
+
+    * BiCGSTAB + Jacobi is about 10x faster than UMFPACK per solve, and about 3x faster
+      than GMRES + Jacobi. BiCGSTAB does fixed work per iteration (two matrix-vector
+      products, constant memory), while GMRES orthogonalizes against a growing basis, has
+      to restart, and runs a Python-level inner loop in SciPy.
+    * Jacobi suits the technosphere matrix: dividing by the production amounts on the
+      diagonal gives ``D^-1 A = I - T'`` with the eigenvalues of ``T'`` well inside the
+      unit circle, so Krylov methods converge in a few dozen iterations. It costs one
+      elementwise division per iteration and is trivially rebuilt for every sample.
+    * Warm starts help only modestly (about 25% for GMRES). Monte Carlo matrices differ a
+      lot from the static one, but the static solution is only about 4% from each sampled
+      solution, so a good ``x0`` saves just the first few iterations.
+    * Reusing the static LU as a preconditioner converges in 3-4 iterations, but each
+      application costs two triangular solves (about 27 ms). Static ``spilu`` is singular
+      or useless. Subspace recycling (LGMRES, GCROT(m,k)) gave no gain.
+    * PETSc is marginally faster, but a heavy dependency for about 1 ms per solve.
+    * Not yet checked: other databases, and ``rtol`` / ``restart`` sweeps.
+
+    x86 + pypardiso
+    ---------------
+
+    Full Monte Carlo iterations (median of 50) on an AMD Ryzen 9 5950X (16 cores),
+    pypardiso 0.4.7, same demand and method as above, with the solving strategy and
+    checks below (``JacobiGMRESLCA`` with ``direct_first_solve=True``). "4 threads" is
+    ``MKL_NUM_THREADS=OMP_NUM_THREADS=4``; "no limit" lets MKL use 16 threads:
+
+    ==========  ==========  ===================  ================  ==================
+    ecoinvent   Threads     ``LCA`` (pypardiso)  ``IterativeLCA``  ``JacobiGMRESLCA``
+    ==========  ==========  ===================  ================  ==================
+    3.10        4           416 ms               74 ms (5.6x)      86 ms (4.8x)
+    3.10        no limit    326 ms               79 ms (4.1x)      92 ms (3.5x)
+    3.12        4           584 ms               92 ms (6.3x)      104 ms (5.6x)
+    3.12        no limit    428 ms               95 ms (4.5x)      109 ms (3.9x)
+    ==========  ==========  ===================  ================  ==================
+
+    Scores match ``LCA`` to within 1e-6 (``IterativeLCA``) and 1e-5 (``JacobiGMRESLCA``).
+    Monte Carlo for eight ill-conditioned demands with strong waste, recycling, or
+    construction loops gave similar speedups and scores within 1e-6, all solved
+    iteratively; for two nuclear construction demands on 3.12, GMRES failed and the
+    fallback stage took over (about 280 ms per iteration). New demands on an unchanged
+    matrix take the same time as ``LCA``, 11-14 ms.
+
+    Solving strategy
+    ----------------
+
+    The first solve is direct, and its factorization of the technosphere matrix is kept as
+    the *reference factorization*. Each later solve then works through these stages:
+
+    #. If the technosphere matrix is still the reference matrix, e.g. for a new demand on
+       the same system, solve directly with the reference factorization. This is as fast
+       as ``LCA``, and much faster than any iterative solver.
+    #. Otherwise, run ``iter_solver`` (BiCGSTAB with a Jacobi preconditioner by default).
+    #. If that fails, run ``fallback_solver`` (BiCGSTAB by default), preconditioned with
+       the reference factorization. Each iteration costs two solves with the reference
+       factorization, but it converges in a few iterations, even for ill-conditioned
+       demands, as long as the matrix is close to the reference, as in Monte Carlo.
+    #. If that fails too, solve directly with a new factorization.
+
+    Each iterative stage stops after ``time_limit`` seconds; by default, the time the
+    first direct solve took (at least 0.1 s), as after that a direct solve would have been
+    faster. After
+    ``max_consecutive_failures`` failures in a row, a stage is skipped for the next
+    ``retry_after`` solves, and then tried again; if it fails again, it is skipped again.
+    In Monte Carlo, a run of hard samples then doesn't turn a stage off for all later
+    samples. ``solver_stats`` counts how many solves each stage did.
+
+    :meth:`reset_reference` drops the reference factorization, so that the next solve is
+    direct again and becomes the new reference, e.g. after a Monte Carlo draw which you
+    rejected was solved directly and became the reference.
+
+    With pypardiso, the reference factorization has its own ``PyPardisoSolver``, separate
+    from the object's solver for direct solves, so direct solves don't replace it. Its
+    memory is released when new matrices are loaded, or when the object is garbage
+    collected. The factorization a direct fallback leaves in the object's solver is
+    released right after the solve, so that only the reference factorization stays in
+    memory.
+
+    Correctness checks
+    ------------------
+
+    Convergence flags can't be trusted: TFQMR reported ``info == 0`` with a solution 20%
+    off, and BiCGSTAB can break down (``info < 0``), stagnate, or return non-finite values.
+
+    A small residual isn't enough either. For demands with strong waste or recycling
+    loops, the technosphere matrix is ill-conditioned, and a relative residual
+    ``||Ax - b|| / ||b||`` of 1e-8 was compatible with a solution 20% off (GMRES,
+    ``market for waste polystyrene``, ecoinvent 3.12). It also goes the other way: for
+    some construction demands, even the direct solution has a relative residual above
+    1e-7, so a residual check rejects correct iterative solutions.
+
+    Each iterative solution is therefore checked by estimating its relative forward error
+    with the reference factorization, ``||A0^-1 (b - Ax)|| / ||x||``, where ``A0`` is the
+    reference matrix. ``A0^-1`` amplifies the residual in the same directions as
+    ``A^-1``, so this tracks the true error closely as long as ``A`` is close to ``A0``:
+    within about 2x over 80 Monte Carlo solves on ecoinvent 3.12. It costs one solve with
+    the reference factorization. Solutions with an estimated error above ``max_error`` are
+    rejected, and solutions below it are accepted even if the solver reports that it didn't
+    converge; if the time limit stops the solver, its last iterate is checked. Without a
+    reference factorization (``direct_first_solve=False``), or with ``max_error=None``,
+    the true residual is checked against
+    ``residual_factor * max(rtol * ||b||, atol)`` instead.
+
+    Every rejected solution is logged as a debug message on the ``bw2calc`` logger.
+
+    Jacobi preconditioner
+    ---------------------
+
+    Scaling each activity to one unit of its reference product turns the technosphere
+    matrix into ``I - T``, with the inputs per unit of output in ``T``, and eigenvalues
+    well inside the unit circle. The preconditioner therefore divides by the *production
+    pivots* ``A[p(j), j]``, where ``p(j)`` is the row of the reference product of activity
+    column ``j``: ``(M r)[j] = r[p(j)] / A[p(j), j]``. This is Jacobi preconditioning after
+    the row permutation ``p``; nothing is reordered, each application is one gather and
+    one multiplication.
+
+    ``p`` comes from the reference exchange flags in the datapackages (bw_processing's
+    ``reference_array``). For databases where processes and their products share an id,
+    ``p(j) = j``, and this is the plain diagonal. For databases with separate product
+    nodes, product rows are numbered independently of activity columns, so the diagonal
+    holds arbitrary entries, often zeros, and only the pivot map gives a useful
+    preconditioner. Permuting rows doesn't change the solution, so a wrong pairing only
+    costs speed, never correctness.
+
+    The preconditioner doesn't rescale anything. The solver uses ``M`` only to choose its
+    search directions (in SciPy's BiCGSTAB: ``phat = M @ p``, then ``x += alpha * phat``),
+    so the iterate ``x`` is always the supply in the original units, and every product
+    with ``A`` uses the unscaled technosphere matrix. ``technosphere_matrix`` and
+    ``biosphere_matrix`` are never changed, and ``supply_array``, the inventory ``B @ x``,
+    and the impact assessment are calculated as for :class:`~bw2calc.lca.LCA`. A change of
+    variables ``x = D^-1 y`` would need ``B D^-1`` (or converting ``y`` back to ``x``), but
+    none is made. The forward error check also uses the original ``A``, so a poor ``M``
+    can make a stage slower or fail, but can't make it accept a wrong solution.
+
+    ``jacobi_pairing`` chooses how ``p`` is found:
+
+    * ``"auto"`` (default): from the reference exchange flags, if they pair every column
+      with exactly one row, and every row with exactly one column. Otherwise, e.g. for
+      datapackages without flags, the diagonal is used. Missing flags give a warning to
+      update bw2data; if flags exist but can't be used, the reason is
+      logged at INFO level.
+    * ``"reference"``: from the flags, raising
+      :class:`~bw2calc.errors.InvalidReferenceFlags` if they can't be used.
+    * ``"diagonal"``: always the diagonal, ignoring the flags.
+
+    In Monte Carlo, ``p`` and the pivot values are handled separately:
+
+    #. ``load_lci_data()`` builds the matrices and clears ``p``.
+    #. The first solve is direct, and keeps the reference factorization. No preconditioner
+       is built.
+    #. ``next()`` draws new values into the same matrix structure. The prepared matrix
+       copy and the cached preconditioner are discarded; ``p`` is kept, as Monte Carlo
+       changes values, not structure. ``p`` is only rebuilt if ``technosphere_matrix`` is
+       replaced by a matrix of another shape, which the flags then usually don't fit, so
+       the diagonal is used.
+    #. The iterative stage makes a prepared copy of the sampled matrix, builds ``p`` from
+       the flags if this is the first time, and reads this sample's production amounts
+       ``A[p(j), j]``. Production amounts can be uncertain, so they are read from every
+       sample. BiCGSTAB then solves the sampled system with this ``M``, starting from the
+       previous solution, and the result goes through the forward error check and, if
+       needed, the fallback stages as usual.
+    #. Further demands on the same sample reuse the cached ``M``.
+
+    If a pivot is zero or not finite, e.g. a sampled production amount of zero, which is
+    removed from the prepared copy, that sample's iterative stage runs without a
+    preconditioner. ``preconditioner_source`` tells which preconditioner the last run of
+    the iterative stage used: ``"production_pivots"``, ``"diagonal"``, or ``None``. It is
+    set when the stage runs, so it keeps its value while the stage is skipped, and
+    calling ``build_preconditioner()`` doesn't change it.
+
+    Monte Carlo on BAFU 2026 v1 (11,947 x 11,947, 114k nonzeros), demand 1 kWh
+    ``Electricity, low voltage, at grid`` (CH), 30 iterations, Apple M1 Max, no
+    scikit-umfpack. "Separate products" gives the product rows ids which sort
+    independently of the process ids, as separate ``product`` nodes do; this leaves
+    11,939 zeros on the diagonal:
+
+    =================  ==================  ==============  ==========  ===================
+    Product ids        Preconditioner      ms / iteration  Iterations  Stage
+    =================  ==================  ==============  ==========  ===================
+    Shared             -- (``LCA``)        200             --          --
+    Shared             Diagonal            43              20          iterative
+    Shared             Production pivots   42              20          iterative
+    Separate products  -- (``LCA``)        183             --          --
+    Separate products  None (zero diag.)   122             1000        fallback_iterative
+    Separate products  Production pivots   44              20          iterative
+    =================  ==================  ==============  ==========  ===================
+
+    With the diagonal, the zeros left the iterative stage without a preconditioner, so it
+    ran to ``maxiter`` and the fallback stage solved every sample. Supply arrays were
+    within 2e-8 of ``LCA`` in all cases.
+
+    Warm starts
+    -----------
+
+    With ``use_guess=True``, the previous solution is used as the initial guess ``x0`` for
+    the next iterative solve.
+
+    Subclasses can change the preconditioner by overriding :meth:`build_preconditioner`
+    (return ``None`` for no preconditioning), and add solver arguments by overriding
+    :meth:`solver_kwargs`.
+
+    :param demand: Functional unit mapping passed through to :class:`bw2calc.lca.LCA`.
+    :type demand: dict
+    :param data_objs: Datapackages passed through to :class:`bw2calc.lca.LCA`.
+    :type data_objs: iterable
+    :param iter_solver: Iterative solver function. Defaults to
+        :func:`scipy.sparse.linalg.bicgstab`. ``None`` or ``False`` turns off iterative
+        solving: changed matrices are always solved directly.
+    :type iter_solver: callable or None
+    :param rtol: Relative tolerance for convergence.
+    :type rtol: float
+    :param atol: Absolute tolerance floor for convergence.
+    :type atol: float
+    :param maxiter: Maximum number of solver iterations.
+    :type maxiter: int or None
+    :param use_guess: If ``True``, use the previous solution as ``x0`` for the next solve.
+    :type use_guess: bool
+    :param direct_first_solve: If ``True``, solve the first system directly and keep its
+        factorization as the reference factorization. If ``False``, there is no reference
+        factorization: every solve is iterative, solutions are checked by their residual,
+        and failures go straight to the direct solver.
+    :type direct_first_solve: bool
+    :param residual_factor: Slack factor for the residual check, used when there is no
+        forward error check.
+    :type residual_factor: float
+    :param max_error: Maximum estimated relative forward error of an iterative solution.
+        ``None`` checks the residual instead.
+    :type max_error: float or None
+    :param time_limit: Time limit in seconds for each iterative stage. ``"auto"`` uses the
+        time of the first direct solve, at least 0.1 s, or no limit without one. ``None``
+        means no limit.
+    :type time_limit: float, str, or None
+    :param fallback_solver: Iterative solver preconditioned with the reference
+        factorization, used when ``iter_solver`` fails. Defaults to
+        :func:`scipy.sparse.linalg.bicgstab`. ``None`` turns off the fallback stage.
+    :type fallback_solver: callable or None
+    :param fallback_maxiter: Maximum number of iterations for ``fallback_solver``.
+    :type fallback_maxiter: int or None
+    :param max_consecutive_failures: Skip an iterative stage after this many failures in a
+        row. ``None`` never skips a stage.
+    :type max_consecutive_failures: int or None
+    :param retry_after: Number of solves a failing stage is skipped for before it is tried
+        again. ``None`` skips it until new matrices are loaded.
+    :type retry_after: int or None
+    :param jacobi_pairing: How the Jacobi preconditioner pairs activity columns with
+        product rows: ``"auto"``, ``"reference"``, or ``"diagonal"``; see above.
+    :type jacobi_pairing: str
+    """
+
+    def solve_linear_system(self, demand: Optional[np.ndarray] = None) -> np.ndarray:
+        if demand is None:
+            demand = self.demand_array
+
+        x0 = self.guess if self.use_guess else None
+        solution = self.solve_with_iterative_strategy(demand, x0)
 
         if self.use_guess:
             # Keep latest solution for the next warm-started call.

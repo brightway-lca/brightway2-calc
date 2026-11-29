@@ -1,5 +1,5 @@
 import warnings
-from typing import Optional
+from typing import Optional, Union
 
 import numpy as np
 import xarray
@@ -7,7 +7,8 @@ from scipy import sparse
 
 from bw2calc import PYPARDISO, UMFPACK, factorized
 from bw2calc.errors import InaccurateSolution
-from bw2calc.fast_supply_arrays import FastSupplyArraysMixin
+from bw2calc.fast_supply_arrays import FastSupplyArraysMixin, demands_count
+from bw2calc.iterative_lca import IterativeSolverMixin
 from bw2calc.multi_lca import MultiLCA
 from bw2calc.utils import as_columns, relative_residual
 
@@ -17,6 +18,11 @@ else:
     PyPardisoError, PyPardisoSolver = None, None
 
 DIRECTIONS = ("auto", "forward", "adjoint")
+LINEAR_SOLVERS = ("direct", "iterative", "auto")
+NO_FAST_SOLVER = (
+    "`FastScoresOnlyMultiLCA` only supported with PARDISO and UMFPACK solvers, or with the "
+    'iterative solver in the forward direction (`linear_solver="iterative"`)'
+)
 DEFAULT_DIRECTION_WARNING = """The default `direction` of `FastScoresOnlyMultiLCA` will change from "forward" to "auto" in a future release.
 This calculation has more demands ({demands}) than impact category combinations ({categories}), so "auto" would use the faster adjoint direction.
 The scores are the same, but the adjoint direction doesn't calculate `supply_array`.
@@ -30,7 +36,7 @@ STOCHASTIC_MATRICES = (
 )
 
 
-class FastScoresOnlyMultiLCA(MultiLCA, FastSupplyArraysMixin):
+class FastScoresOnlyMultiLCA(IterativeSolverMixin, MultiLCA, FastSupplyArraysMixin):
     """Use chunking and pre-calculate as much as possible to optimize speed for multiple LCA
     calculations.
 
@@ -67,6 +73,41 @@ class FastScoresOnlyMultiLCA(MultiLCA, FastSupplyArraysMixin):
     residual_tolerance : float, optional
         Maximum relative residual of the adjoint solve before raising ``InaccurateSolution``.
         ``None`` disables the check.
+    linear_solver : str, optional
+        How the forward direction solves the technosphere system: ``"direct"`` (default)
+        factorizes the matrix once per calculation, and solves all demands with it;
+        ``"iterative"`` solves each demand as :class:`~bw2calc.iterative_lca.IterativeLCA`
+        does; ``"auto"`` uses ``"iterative"`` for Monte Carlo and other iterated
+        calculations with fewer than ``iterative_demand_threshold`` demands, and
+        ``"direct"`` otherwise. Not used in the adjoint direction.
+    iterative_demand_threshold : int, optional
+        Number of demands from which ``linear_solver="auto"`` solves directly. An iterative
+        solve costs about 1/8 of a factorization on ecoinvent-sized matrices, so the default
+        is 8.
+
+    The other keyword arguments of :class:`~bw2calc.iterative_lca.IterativeLCA`, e.g.
+    ``iter_solver``, ``rtol``, ``max_error``, or ``use_guess``, are accepted too, and apply
+    to the iterative solver.
+
+    Iterative solving
+    -----------------
+
+    With the iterative solver, the first solve is direct, and its factorization is kept as
+    the reference factorization. The other demands on the same matrix are solved directly
+    with it. In later Monte Carlo iterations, each demand is solved iteratively, with the
+    preconditioner and the reference factorization shared by all demands, the forward error
+    of each solution checked against the reference factorization, and the fallback stages
+    of ``IterativeLCA``. With ``use_guess``, each demand starts from its own solution in the
+    previous iteration, which is kept in ``guess`` (one column per demand, so a second copy
+    of ``supply_array``; pass ``use_guess=False`` to save this memory with many demands).
+    Failures of the iterative stages are counted per demand, so one hard demand is skipped
+    without affecting the others, and if a draw needs the direct fallback, it is factorized
+    once for all demands. ``solver_stats`` counts the solves done by each stage, over all
+    demands.
+
+    Call :meth:`reset_reference` to drop the reference factorization, e.g. after a rejected
+    draw became the reference; the next solve is direct again, and becomes the new
+    reference.
 
     """
 
@@ -76,18 +117,23 @@ class FastScoresOnlyMultiLCA(MultiLCA, FastSupplyArraysMixin):
         chunk_size: int = 50,
         direction: Optional[str] = None,
         residual_tolerance: Optional[float] = 1e-8,
+        linear_solver: str = "direct",
+        iterative_demand_threshold: int = 8,
         **kwargs,
     ):
         # Extract chunk_size before passing to super() to avoid it being consumed
         # by MultiLCA.__init__, then manually initialize mixin attributes
         super().__init__(*args, **kwargs)
         self.set_chunk_size(chunk_size)
+        self.linear_solver = linear_solver
+        self.iterative_demand_threshold = iterative_demand_threshold
 
         self.direction = "forward" if direction is None else direction
         self._default_direction = direction is None
         self.residual_tolerance = residual_tolerance
 
-        if UMFPACK:
+        # The iterative solver doesn't use `FastSupplyArraysMixin`
+        if UMFPACK and self.linear_solver != "iterative":
             warnings.warn(
                 """Using UMFPACK - the speedups in `FastSupplyArraysMixin` work better when using PARDISO"""  # noqa: E501
             )
@@ -104,6 +150,17 @@ class FastScoresOnlyMultiLCA(MultiLCA, FastSupplyArraysMixin):
             self._check_adjoint_supported()
         self._direction = value
         self._default_direction = False
+
+    @property
+    def linear_solver(self) -> str:
+        return self._linear_solver
+
+    @linear_solver.setter
+    def linear_solver(self, value: str) -> None:
+        # Not called `solver`: `_delete_solver_state` deletes a `solver` attribute.
+        if value not in LINEAR_SOLVERS:
+            raise ValueError(f"Invalid linear_solver: {value}; must be one of {LINEAR_SOLVERS}")
+        self._linear_solver = value
 
     def lci(self) -> None:
         raise NotImplementedError(
@@ -210,14 +267,18 @@ class FastScoresOnlyMultiLCA(MultiLCA, FastSupplyArraysMixin):
         ``redo_lci`` and Monte Carlo classes.
 
         """
-        if not (PYPARDISO or UMFPACK):
-            raise ValueError(
-                "`FastScoresOnlyMultiLCA` only supported with PARDISO and UMFPACK solvers"
-            )
+        # Checked before loading for the direct solver, so this fails fast; `"auto"` needs
+        # the loaded data to decide.
+        if not (PYPARDISO or UMFPACK or self.linear_solver != "direct"):
+            raise ValueError(NO_FAST_SOLVER)
 
         if not hasattr(self, "technosphere_matrix"):
             self._load_datapackages()
             self.build_precalculated()
+
+        iterative = self._use_iterative(len(self.demand_keys)) and not self._use_adjoint()
+        if not (PYPARDISO or UMFPACK or iterative):
+            raise ValueError(NO_FAST_SOLVER)
 
         # The setter checks this too, but `use_arrays`, `use_distributions`, or `selective_use`
         # can be changed after the direction is set
@@ -268,6 +329,52 @@ class FastScoresOnlyMultiLCA(MultiLCA, FastSupplyArraysMixin):
             raise NotImplementedError(
                 "The adjoint direction doesn't support `use_arrays` or `use_distributions` yet"
             )
+
+    def _use_iterative(self, demands: int) -> bool:
+        """Solve ``demands`` demands iteratively?"""
+        if self.linear_solver == "auto":
+            return self._is_stochastic() and demands < self.iterative_demand_threshold
+        return self.linear_solver == "iterative"
+
+    def calculate_supply_arrays(
+        self, demands: Union[list[np.ndarray], sparse.spmatrix, sparse.sparray]
+    ) -> np.ndarray:
+        """Calculate supply arrays with dimensions ``[activities, demands]``, with the
+        direct or iterative solver; see ``linear_solver``.
+
+        Only the object's own ``demand_matrix`` is warm-started; other demands don't use or
+        change ``guess``."""
+        if self._use_iterative(demands_count(demands)):
+            return self._calculate_iterative(demands)
+        return super().calculate_supply_arrays(demands)
+
+    def _calculate_iterative(self, demands) -> np.ndarray:
+        supply_array = np.zeros((self.technosphere_matrix.shape[0], demands_count(demands)))
+        # Warm starts and failure counts belong to the object's own demands. Without new
+        # matrix values there is nothing to warm start, so don't keep a second copy of the
+        # supply array.
+        own = demands is getattr(self, "demand_matrix", None)
+        keep_guess = own and self.use_guess and self._is_stochastic()
+        guess = self.guess if keep_guess else None
+        if guess is not None and guess.shape != supply_array.shape:
+            # A technosphere matrix of another shape.
+            guess = None
+
+        index = 0
+        # A draw which the iterative stages can't solve would otherwise be factorized
+        # again for every demand.
+        with self._shared_direct_factorization():
+            for chunk in self._demand_chunks(demands, self.chunk_size):
+                for demand in chunk.T:
+                    x0 = None if guess is None else np.array(guess[:, index])
+                    supply_array[:, index] = self.solve_with_iterative_strategy(
+                        np.ascontiguousarray(demand), x0, key=index if own else None
+                    )
+                    index += 1
+
+        if keep_guess:
+            self.guess = supply_array.copy()
+        return supply_array
 
     def _use_adjoint(self) -> bool:
         if self.direction == "auto":
