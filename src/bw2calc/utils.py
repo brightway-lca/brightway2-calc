@@ -1,6 +1,6 @@
 import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator, Union
 
 import bw_processing as bwp
 import numpy as np
@@ -338,3 +338,137 @@ def production_pivot_map(rows: np.ndarray, cols: np.ndarray, shape: tuple) -> np
             )
         )
     return pivot_rows
+
+
+class _EntryPositions:
+    """Where the values of each resource group of a ``MappedMatrix`` go in ``matrix.data``.
+
+    ``groups`` has one ``(positions, inverse, counts)`` tuple per resource group: ``positions``
+    are the indices in ``matrix.data`` the group writes to, or ``None`` for an empty group. For
+    a group which sums duplicates, ``positions`` are unique, ``inverse`` gives the index in
+    ``positions`` of each of the group's values, and ``counts`` the number of values summed
+    into each position; otherwise ``inverse`` is ``None`` and ``counts`` is 1.
+
+    Only valid while the structure of the matrix is the same; see ``matches``."""
+
+    def __init__(self, mapped_matrix):
+        matrix = mapped_matrix.matrix
+        # Copies, as these arrays can be changed in place
+        self.indptr, self.indices = matrix.indptr.copy(), matrix.indices.copy()
+
+        # Stored entries as sorted integer keys, built once for all groups
+        n_cols = matrix.shape[1]
+        stored_rows = np.repeat(np.arange(matrix.shape[0], dtype=np.int64), np.diff(matrix.indptr))
+        keys = stored_rows * n_cols + matrix.indices.astype(np.int64)
+        order = np.argsort(keys, kind="stable")
+        keys = keys[order]
+
+        def find(rows, cols):
+            wanted = np.asarray(rows, dtype=np.int64) * n_cols + np.asarray(cols, dtype=np.int64)
+            return order[np.searchsorted(keys, wanted)]
+
+        self.groups = []
+        for group in mapped_matrix.groups:
+            if group.empty:
+                self.groups.append((None, None, None))
+            elif group.aggregate:
+                self.groups.append(
+                    np.unique(
+                        find(group.row_masked, group.col_masked),
+                        return_inverse=True,
+                        return_counts=True,
+                    )
+                )
+            else:
+                pos = find(group.row_matrix, group.col_matrix)
+                self.groups.append((pos, None, np.ones(len(pos), dtype=np.int64)))
+
+    def matches(self, matrix) -> bool:
+        """Whether ``matrix`` still stores the same entries in the same order."""
+        return np.array_equal(self.indptr, matrix.indptr) and np.array_equal(
+            self.indices, matrix.indices
+        )
+
+
+ROUND_OFF = "round-off"
+
+
+def snap_cancelled_entries(
+    mapped_matrix, tolerance: Union[float, str] = ROUND_OFF, positions: Any = None
+) -> tuple:
+    """Set the entries of ``mapped_matrix.matrix`` which cancel to round-off residue to zero.
+
+    For example, a process making 1.0 of a product and taking back 0.7, 0.2 and 0.1 sums to
+    about 1e-17 instead of 0, which no solver sees as singular. The entries stay stored, so the
+    sparsity pattern doesn't change.
+
+    An entry is compared to its *gross*, the sum of the magnitudes of the values that built it.
+    With ``tolerance="round-off"``, the default, it is cancelled if its net value could be
+    nothing but the round-off error of that sum: at most ``(n - 1) * eps * gross``, where ``n``
+    is the number of values and ``eps`` the float64 machine epsilon. This is twice the bound
+    on the error of adding ``n`` floats in any order, so a net value above it is certainly not
+    zero, and is kept. An entry built from one value is never cancelled. This bound doesn't
+    cover errors already in the values, such as allocation factors which were calculated
+    elsewhere and don't sum to exactly one. For those, ``tolerance`` can be a float: then an
+    entry is cancelled if its net value is at most ``tolerance * gross``, which for 1e-12 also
+    drops real values with fewer than about four significant digits left.
+
+    Gross and ``n`` are built the way matrix_utils builds the matrix: values of a group which
+    sums duplicates (``sum_intra_duplicates``) are added up per entry, and a group whose package
+    has ``sum_inter_duplicates`` adds to those of earlier groups, while one without replaces
+    them. ``NaN`` values, which matrix_utils doesn't insert, are skipped. Entries with an
+    infinite value are never set to zero.
+
+    ``positions`` is the cache returned by an earlier call on the same ``mapped_matrix``, as
+    the positions of each group's entries in ``matrix.data`` don't normally change between
+    iterations. It is rebuilt if the stored entries of the matrix did change.
+
+    Returns ``(rows, cols, positions)``: the matrix indices of the entries set to zero, and the
+    cache for the next call. Only works on CSR matrices; other formats are left as they are."""
+    if isinstance(tolerance, str) and tolerance != ROUND_OFF:
+        raise ValueError(f"`tolerance` must be a number or '{ROUND_OFF}', not '{tolerance}'")
+    matrix = mapped_matrix.matrix
+    empty = np.array([], dtype=np.int64)
+    if getattr(matrix, "format", None) != "csr":
+        return empty, empty, positions
+
+    if positions is None or not positions.matches(matrix):
+        positions = _EntryPositions(mapped_matrix)
+
+    gross = np.zeros(len(matrix.data))
+    # Number of values summed into each entry
+    count = np.zeros(len(matrix.data), dtype=np.int64)
+    for group, (pos, inverse, counts) in zip(mapped_matrix.groups, positions.groups):
+        if pos is None or not len(pos):
+            continue
+        values = np.abs(group.data_current)
+        if inverse is not None:
+            # Gross of each entry of a group which sums duplicates; much faster than
+            # ``np.add.at``, and the work depends on the size of the group, not the matrix
+            values = np.bincount(inverse, weights=values, minlength=len(pos))
+        keep = ~np.isnan(values)
+        pos, values, counts = pos[keep], values[keep], counts[keep]
+        if group.package.metadata["sum_inter_duplicates"]:
+            # Like ``matrix[row, col] += data`` in matrix_utils
+            gross[pos] += values
+            count[pos] += counts
+        else:
+            gross[pos] = values
+            count[pos] = counts
+
+    net = matrix.data
+    if tolerance == ROUND_OFF:
+        # Adding n floats in any order is off by at most (n - 1) * u * gross to first order,
+        # with unit round-off u = eps / 2; using eps leaves a factor of two
+        limit = np.maximum(count - 1, 0) * np.finfo(np.float64).eps * gross
+    else:
+        limit = tolerance * gross
+    with np.errstate(invalid="ignore"):
+        # An infinite value makes gross infinite too; it isn't a cancellation
+        cancelled = (net != 0) & (gross > 0) & np.isfinite(gross) & (np.abs(net) <= limit)
+    if not cancelled.any():
+        return empty, empty, positions
+    net[cancelled] = 0.0
+    index = np.flatnonzero(cancelled)
+    rows = np.searchsorted(matrix.indptr, index, side="right") - 1
+    return rows.astype(np.int64), matrix.indices[index].astype(np.int64), positions

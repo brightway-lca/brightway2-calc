@@ -140,6 +140,9 @@ class PartitionedMonteCarloLCA(Iterator):
             # Deprecated ``seed_override``; this class always used distributions
             self.calculation_config.use_distributions = True
 
+        # Products of the static technosphere entries which cancelled; see ``cancelled_products``
+        self._static_cancelled_products = []
+
         packages = [get_datapackage(obj) for obj in data_objs]
         (
             self.static_packages,
@@ -183,6 +186,16 @@ class PartitionedMonteCarloLCA(Iterator):
     @seed_override.setter
     def seed_override(self, value: Optional[int]) -> None:
         self.calculation_config.seed = value
+
+    @property
+    def cancelled_products(self) -> list:
+        """Ids of the products of the technosphere entries set to zero because they cancelled
+        to round-off residue: those of the static system, which is built once, and those of the
+        current iteration of the stochastic system. See
+        ``CalculationConfig.cancellation_tolerance``."""
+        lca = getattr(self, "_lca", None)
+        current = lca.cancelled_products if lca is not None else []
+        return sorted(set(self._static_cancelled_products).union(current))
 
     @property
     def score(self) -> float:
@@ -349,8 +362,12 @@ class PartitionedMonteCarloLCA(Iterator):
         static_lca = LCA(
             demand={0: 1.0},
             data_objs=self.static_packages,
+            calculation_config=CalculationConfig(
+                cancellation_tolerance=self.calculation_config.cancellation_tolerance
+            ),
         )
         static_lca.load_lci_data()
+        self._static_cancelled_products = static_lca.cancelled_products
         static_lca.decompose_technosphere()
 
         # Map static product db id → static activity db id (via production exchanges)

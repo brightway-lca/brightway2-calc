@@ -2,10 +2,10 @@ import inspect
 import os
 import sys
 import warnings
-from typing import Optional, Union
+from typing import Annotated, Literal, Optional, Union
 
 import matrix_utils as mu
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 # ``derive_group_seeds`` was added in matrix_utils 0.10:
 # https://github.com/brightway-lca/matrix_utils/pull/52
@@ -68,6 +68,21 @@ class CalculationConfig(BaseModel):
         and every later solve with ``self.solver``, and ``FastSupplyArraysMixin``. Solves
         without ``factorize=True``, ``FastScoresOnlyMultiLCA.solve_adjoint``, and the reference
         solves of ``IterativeLCA`` are always refined. No effect with PARDISO or SuperLU.
+    cancellation_tolerance : "round-off", float, or None
+        Technosphere entries which cancel to round-off residue are set to exactly zero, so that
+        exchanges which are meant to cancel (e.g. 1.0 - 0.7 - 0.2 - 0.1) don't leave a residue
+        like 1e-17, which solvers don't see as singular. An entry is compared to its *gross*,
+        the summed magnitudes of the values that built it. With ``"round-off"``, the default, it
+        is set to zero if its net value is at most ``(n - 1) * eps * gross``, where ``n`` is the
+        number of values and ``eps`` the float64 machine epsilon: only what the round-off error
+        of the sum can explain. With a float, it is set to zero if its net value is at most that
+        fraction of its gross; this also catches values which don't cancel exactly because of
+        errors made before they were stored, but e.g. ``1e-12`` drops real values with fewer
+        than about four significant digits left. A float must be less than 1, as the net value
+        of an entry built from a single value is its gross. ``None`` turns it off. Applied when
+        the matrix is built and after each Monte Carlo iteration; the entries stay stored. The
+        products of the entries set to zero are in the LCA object's ``cancelled_products``. See
+        https://github.com/brightway-lca/brightway2-calc/issues/201.
 
     Example
     -------
@@ -90,6 +105,9 @@ class CalculationConfig(BaseModel):
     derive_group_seeds: Optional[bool] = None
     matrices: dict[str, MatrixConfig] = {}
     iterative_refinement: bool = True
+    cancellation_tolerance: Union[
+        Literal["round-off"], Annotated[float, Field(ge=0, lt=1, allow_inf_nan=False)], None
+    ] = "round-off"
 
     def _matrix(self, matrix_label: str) -> MatrixConfig:
         matrix = self.matrices.get(matrix_label)
