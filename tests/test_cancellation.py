@@ -70,9 +70,10 @@ def entry(lca, product=2, activity=101):
 
 
 def test_config_default():
-    assert CalculationConfig().cancellation_tolerance == 1e-12
+    assert CalculationConfig().cancellation_tolerance == "round-off"
+    assert CalculationConfig(cancellation_tolerance=1e-12).cancellation_tolerance == 1e-12
     assert CalculationConfig(cancellation_tolerance=None).cancellation_tolerance is None
-    for value in (-1, 1, 2.5, float("inf"), float("nan")):
+    for value in (-1, 1, 2.5, float("inf"), float("nan"), "roundoff"):
         with pytest.raises(ValidationError):
             CalculationConfig(cancellation_tolerance=value)
 
@@ -339,3 +340,68 @@ def test_positions_rebuilt_after_structure_change():
     assert entry(lca) == 0
     assert lca.cancelled_products == [2]
     assert np.allclose(lca.technosphere_matrix.toarray(), [[1, -0.5], [0, 1]])
+
+
+def exact_small_net(values=(1e6, -1e6, 1e-7)):
+    # Sums to exactly 1e-7, which is 5e-14 of the gross: small, but not round-off
+    dp = bwp.create_datapackage()
+    production(dp)
+    dp.add_persistent_vector(
+        matrix="technosphere_matrix",
+        data_array=np.array(values),
+        name="small-net",
+        indices_array=np.array([(2, 101)] * len(values), dtype=bwp.INDICES_DTYPE),
+    )
+    return dp
+
+
+def test_round_off_keeps_real_small_net():
+    lca = LCA({1: 1}, data_objs=[exact_small_net()])
+    lca.load_lci_data()
+    assert entry(lca) == 1e-7
+    assert lca.cancelled_products == []
+
+
+def test_fixed_tolerance_drops_real_small_net():
+    lca = LCA(
+        {1: 1}, data_objs=[exact_small_net()], calculation_config={"cancellation_tolerance": 1e-12}
+    )
+    lca.load_lci_data()
+    assert entry(lca) == 0
+    assert lca.cancelled_products == [2]
+
+
+def test_round_off_bound_grows_with_number_of_values():
+    # Ten times 0.1 is 1 - 1.1e-16, so the entry is the round-off of eleven values
+    dp = exact_small_net([-1.0] + [0.1] * 10)
+    lca = LCA({1: 1}, data_objs=[dp], calculation_config={"cancellation_tolerance": None})
+    lca.load_lci_data()
+    assert entry(lca) != 0
+    lca = LCA({1: 1}, data_objs=[dp])
+    lca.load_lci_data()
+    assert entry(lca) == 0
+
+
+def test_round_off_never_snaps_single_value_per_group():
+    # One value overwritten by another package: one value built the entry
+    first = exact_small_net([1.0])
+    second = bwp.create_datapackage()
+    second.add_persistent_vector(
+        matrix="technosphere_matrix",
+        data_array=np.array([5e-324]),
+        name="tiny",
+        indices_array=np.array([(2, 101)], dtype=bwp.INDICES_DTYPE),
+    )
+    lca = LCA({1: 1}, data_objs=[first, second])
+    lca.load_lci_data()
+    assert entry(lca) == 5e-324
+    assert lca.cancelled_products == []
+
+
+def test_unknown_tolerance_string():
+    from bw2calc.utils import snap_cancelled_entries
+
+    lca = LCA({1: 1}, data_objs=[package()])
+    lca.load_lci_data()
+    with pytest.raises(ValueError):
+        snap_cancelled_entries(lca.technosphere_mm, "exact")
