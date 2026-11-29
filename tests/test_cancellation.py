@@ -324,9 +324,12 @@ def test_positions_rebuilt_after_structure_change():
     lca = LCA({1: 1}, data_objs=[array_package()], calculation_config={"use_arrays": True})
     lca.lci()
     assert entry(lca) == 0
-    # Drops the stored zero, so the cached positions no longer fit `matrix.data`
-    lca.technosphere_mm.matrix.eliminate_zeros()
-    assert lca.technosphere_mm.matrix.nnz == 3
+    # Drop the stored zero, so the cached positions no longer fit `matrix.data`. On a copy,
+    # as the index arrays of the original can be read-only.
+    pruned = lca.technosphere_mm.matrix.copy()
+    pruned.eliminate_zeros()
+    assert pruned.nnz == 3
+    lca.technosphere_matrix = lca.technosphere_mm.matrix = pruned
 
     with warnings.catch_warnings():
         # matrix_utils inserts the entry again
