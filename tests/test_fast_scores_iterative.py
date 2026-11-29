@@ -10,6 +10,7 @@ from scipy.sparse.linalg import bicgstab
 from bw2calc import IterativeLCA
 from bw2calc.fast_scores import FastScoresOnlyMultiLCA
 from bw2calc.fast_supply_arrays import FastSupplyArraysMixin
+from bw2calc.iterative_lca import _tolerance_keyword
 
 MC_CONFIG = {"use_distributions": True, "seed": 42}
 
@@ -42,6 +43,11 @@ def no_fast_solvers():
         patch("bw2calc.fast_scores.UMFPACK", False),
     ):
         yield
+
+
+def run_bicgstab(A, b, rtol=1e-8, **kwargs):
+    """`bicgstab` for wrappers which take `rtol`; SciPy before 1.12 calls it `tol`."""
+    return bicgstab(A, b, **{_tolerance_keyword(bicgstab): rtol}, **kwargs)
 
 
 def solve_directly(lca):
@@ -89,7 +95,7 @@ def test_warm_start_per_demand(basic_test_data, no_fast_solvers):
 
     def recording_solver(A, b, x0=None, **kwargs):
         x0s.append(None if x0 is None else np.array(x0))
-        return bicgstab(A, b, x0=x0, **kwargs)
+        return run_bicgstab(A, b, x0=x0, **kwargs)
 
     lca = make(basic_test_data, linear_solver="iterative", iter_solver=recording_solver)
     lca.calculate()
@@ -110,7 +116,7 @@ def test_no_warm_start(basic_test_data, no_fast_solvers):
 
     def recording_solver(A, b, x0=None, **kwargs):
         x0s.append(x0)
-        return bicgstab(A, b, x0=x0, **kwargs)
+        return run_bicgstab(A, b, x0=x0, **kwargs)
 
     lca = make(
         basic_test_data, linear_solver="iterative", iter_solver=recording_solver, use_guess=False
@@ -179,7 +185,10 @@ def test_direct_linear_solver_doesnt_use_iterative(basic_test_data):
     with patch.object(lca, "_calculate_iterative") as iterative:
         lca._load_datapackages()
         lca.build_precalculated()
-        with patch.object(FastSupplyArraysMixin, "calculate_supply_arrays") as direct:
+        with (
+            patch("bw2calc.fast_scores.UMFPACK", True),
+            patch.object(FastSupplyArraysMixin, "calculate_supply_arrays") as direct,
+        ):
             direct.return_value = np.zeros((lca.technosphere_matrix.shape[0], 3))
             lca.calculate()
     iterative.assert_not_called()
@@ -247,7 +256,7 @@ def test_stage_failures_counted_per_demand(basic_test_data, no_fast_solvers):
         calls.append(hard)
         if hard:
             return failing_solver(A, b)
-        return bicgstab(A, b, x0=x0, **kwargs)
+        return run_bicgstab(A, b, x0=x0, **kwargs)
 
     lca = make(
         basic_test_data,
