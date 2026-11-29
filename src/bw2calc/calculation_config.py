@@ -5,7 +5,7 @@ import warnings
 from typing import Optional, Union
 
 import matrix_utils as mu
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 # ``derive_group_seeds`` was added in matrix_utils 0.10:
 # https://github.com/brightway-lca/matrix_utils/pull/52
@@ -68,6 +68,15 @@ class CalculationConfig(BaseModel):
         and every later solve with ``self.solver``, and ``FastSupplyArraysMixin``. Solves
         without ``factorize=True``, ``FastScoresOnlyMultiLCA.solve_adjoint``, and the reference
         solves of ``IterativeLCA`` are always refined. No effect with PARDISO or SuperLU.
+    cancellation_tolerance : float, optional
+        Technosphere entries whose net value is at most this fraction of their *gross*, the
+        summed magnitudes of the values that built them, are set to exactly zero, so that
+        exchanges which are meant to cancel (e.g. 1.0 - 0.7 - 0.2 - 0.1) don't leave round-off
+        residue like 1e-17, which solvers don't see as singular. Applied when the matrix is
+        built and after each Monte Carlo iteration; the entries stay stored. The products of
+        the entries set to zero are in the LCA object's ``cancelled_products``. Default
+        ``1e-12``; ``None`` turns it off. See
+        https://github.com/brightway-lca/brightway2-calc/issues/201.
 
     Example
     -------
@@ -90,6 +99,7 @@ class CalculationConfig(BaseModel):
     derive_group_seeds: Optional[bool] = None
     matrices: dict[str, MatrixConfig] = {}
     iterative_refinement: bool = True
+    cancellation_tolerance: Optional[float] = Field(default=1e-12, ge=0)
 
     def _matrix(self, matrix_label: str) -> MatrixConfig:
         matrix = self.matrices.get(matrix_label)

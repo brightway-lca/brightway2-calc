@@ -11,7 +11,7 @@ import numpy as np
 from bw2calc import PYPARDISO, spsolve
 from bw2calc.calculation_config import CalculationConfig
 from bw2calc.errors import EmptyBiosphere, NonsquareTechnosphere
-from bw2calc.utils import lu_solver
+from bw2calc.utils import lu_solver, snap_cancelled_entries
 
 if PYPARDISO:
     from pypardiso.pardiso_wrapper import PyPardisoError, PyPardisoSolver
@@ -160,6 +160,7 @@ class LCABase(Iterator):
         )
         self.dicts.product = partial(self.technosphere_mm.row_mapper.to_dict)
         self.dicts.activity = partial(self.technosphere_mm.col_mapper.to_dict)
+        self.snap_cancelled_technosphere_entries()
         self.technosphere_matrix = self.technosphere_mm.matrix
 
         # Avoid this conversion each time we do a calculation in the future
@@ -197,6 +198,34 @@ class LCABase(Iterator):
                 "No valid biosphere flows found. No inventory results can "
                 "be calculated, `lcia` will raise an error"
             )
+
+    def snap_cancelled_technosphere_entries(self) -> None:
+        """Set technosphere entries which cancel to round-off residue to exactly zero.
+
+        Uses ``calculation_config.cancellation_tolerance``; see
+        ``bw2calc.utils.snap_cancelled_entries``. Changes the matrix of ``technosphere_mm`` in
+        place, and sets ``cancelled_products`` to the ids of the products (rows) of the entries
+        set to zero, sorted. Called by ``load_lci_data`` and after each Monte Carlo
+        iteration, before ``after_matrix_iteration``."""
+        self.cancelled_products = []
+        mapped_matrix = getattr(self, "technosphere_mm", None)
+        tolerance = self.calculation_config.cancellation_tolerance
+        if mapped_matrix is None or tolerance is None:
+            return
+        cache = getattr(self, "_cancellation_positions", None)
+        if cache is None or cache[0] is not mapped_matrix:
+            cache = (mapped_matrix, None)
+        rows, cols, positions = snap_cancelled_entries(mapped_matrix, tolerance, cache[1])
+        self._cancellation_positions = (mapped_matrix, positions)
+        if not len(rows):
+            return
+        reverse = mapped_matrix.row_mapper.reverse_dict()
+        self.cancelled_products = sorted({reverse[row] for row in rows.tolist()})
+        logger.info(
+            "Set %s technosphere entries which cancel to round-off residue to zero",
+            len(rows),
+            extra={"cancelled_products": self.cancelled_products},
+        )
 
     def remap_inventory_dicts(self) -> None:
         """Remap ``self.dicts.activity|product|biosphere`` and ``self.demand``

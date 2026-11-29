@@ -178,6 +178,8 @@ class LCA(LCABase):
                         },
                     )
 
+            self.snap_cancelled_technosphere_entries()
+
             if hasattr(self, "after_matrix_iteration"):
                 self.after_matrix_iteration()
 

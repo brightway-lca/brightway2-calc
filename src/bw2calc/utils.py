@@ -338,3 +338,79 @@ def production_pivot_map(rows: np.ndarray, cols: np.ndarray, shape: tuple) -> np
             )
         )
     return pivot_rows
+
+
+def _entry_positions(matrix: sparse.csr_matrix, rows: np.ndarray, cols: np.ndarray) -> np.ndarray:
+    """Positions in ``matrix.data`` of the stored entries ``(rows, cols)``, which must exist."""
+    n_cols = matrix.shape[1]
+    stored_rows = np.repeat(np.arange(matrix.shape[0], dtype=np.int64), np.diff(matrix.indptr))
+    keys = stored_rows * n_cols + matrix.indices.astype(np.int64)
+    order = np.argsort(keys, kind="stable")
+    wanted = np.asarray(rows, dtype=np.int64) * n_cols + np.asarray(cols, dtype=np.int64)
+    return order[np.searchsorted(keys[order], wanted)]
+
+
+def snap_cancelled_entries(mapped_matrix, tolerance: float, positions: Any = None) -> tuple:
+    """Set the entries of ``mapped_matrix.matrix`` which cancel to round-off residue to zero.
+
+    An entry is cancelled if its net value is at most ``tolerance`` times its *gross*, the sum
+    of the magnitudes of the values that built it. For example, a process making 1.0 of a
+    product and taking back 0.7, 0.2 and 0.1 sums to about 1e-17 instead of 0, which no solver
+    sees as singular. The entries stay stored, so the sparsity pattern doesn't change.
+
+    Gross is built the way matrix_utils builds the matrix: values of a group which sums
+    duplicates (``sum_intra_duplicates``) are added up per entry, and a group whose package has
+    ``sum_inter_duplicates`` adds to the gross of earlier groups, while one without overwrites
+    it. ``NaN`` values, which matrix_utils doesn't insert, are skipped.
+
+    ``positions`` is the cache returned by an earlier call on the same ``mapped_matrix``; the
+    positions of each group's entries in ``matrix.data`` don't change between iterations.
+
+    Returns ``(rows, cols, positions)``: the matrix indices of the entries set to zero, and the
+    cache for the next call. Only works on CSR matrices; other formats are left as they are."""
+    matrix = mapped_matrix.matrix
+    empty = np.array([], dtype=np.int64)
+    if getattr(matrix, "format", None) != "csr":
+        return empty, empty, positions
+
+    if positions is None:
+        positions = [
+            (
+                None
+                if group.empty
+                else _entry_positions(
+                    matrix,
+                    group.row_masked if group.aggregate else group.row_matrix,
+                    group.col_masked if group.aggregate else group.col_matrix,
+                )
+            )
+            for group in mapped_matrix.groups
+        ]
+
+    gross = np.zeros(matrix.data.shape)
+    for group, pos in zip(mapped_matrix.groups, positions):
+        if pos is None or not len(pos):
+            continue
+        values = np.abs(group.data_current)
+        if group.aggregate:
+            summed = np.zeros(gross.shape)
+            np.add.at(summed, pos, values)
+            pos = np.unique(pos)
+            values = summed[pos]
+        keep = ~np.isnan(values)
+        pos, values = pos[keep], values[keep]
+        if group.package.metadata["sum_inter_duplicates"]:
+            # Like ``matrix[row, col] += data`` in matrix_utils
+            gross[pos] += values
+        else:
+            gross[pos] = values
+
+    net = matrix.data
+    with np.errstate(invalid="ignore"):
+        cancelled = (net != 0) & (gross > 0) & (np.abs(net) <= tolerance * gross)
+    if not cancelled.any():
+        return empty, empty, positions
+    net[cancelled] = 0.0
+    index = np.flatnonzero(cancelled)
+    rows = np.searchsorted(matrix.indptr, index, side="right") - 1
+    return rows.astype(np.int64), matrix.indices[index].astype(np.int64), positions
