@@ -373,30 +373,30 @@ def snap_cancelled_entries(mapped_matrix, tolerance: float, positions: Any = Non
     if getattr(matrix, "format", None) != "csr":
         return empty, empty, positions
 
+    nnz = len(matrix.data)
     if positions is None:
-        positions = [
-            (
-                None
-                if group.empty
-                else _entry_positions(
-                    matrix,
-                    group.row_masked if group.aggregate else group.row_matrix,
-                    group.col_masked if group.aggregate else group.col_matrix,
+        positions = []
+        for group in mapped_matrix.groups:
+            if group.empty:
+                positions.append((None, None))
+            elif group.aggregate:
+                pos = _entry_positions(matrix, group.row_masked, group.col_masked)
+                # The entries a summing group writes to, each once
+                touched = np.flatnonzero(np.bincount(pos, minlength=nnz))
+                positions.append((pos, touched))
+            else:
+                positions.append(
+                    (_entry_positions(matrix, group.row_matrix, group.col_matrix), None)
                 )
-            )
-            for group in mapped_matrix.groups
-        ]
 
-    gross = np.zeros(matrix.data.shape)
-    for group, pos in zip(mapped_matrix.groups, positions):
+    gross = np.zeros(nnz)
+    for group, (pos, touched) in zip(mapped_matrix.groups, positions):
         if pos is None or not len(pos):
             continue
         values = np.abs(group.data_current)
-        if group.aggregate:
-            summed = np.zeros(gross.shape)
-            np.add.at(summed, pos, values)
-            pos = np.unique(pos)
-            values = summed[pos]
+        if touched is not None:
+            # Gross of each entry of a group which sums duplicates; much faster than ``np.add.at``
+            pos, values = touched, np.bincount(pos, weights=values, minlength=nnz)[touched]
         keep = ~np.isnan(values)
         pos, values = pos[keep], values[keep]
         if group.package.metadata["sum_inter_duplicates"]:
