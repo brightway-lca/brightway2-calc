@@ -205,7 +205,7 @@ def test_calculate_no_solver_error(basic_test_data, no_solvers_available):
     fsmlca._load_datapackages()
     fsmlca.build_precalculated()
 
-    with pytest.raises(ValueError, match="only supported with PARDISO and UMFPACK solvers"):
+    with pytest.raises(ValueError, match="only supported with PARDISO, UMFPACK, and KLU"):
         fsmlca.calculate()
 
 
@@ -219,7 +219,7 @@ def test_next_no_solver_error(basic_test_data, no_solvers_available):
     fsmlca._load_datapackages()
     fsmlca.build_precalculated()
 
-    with pytest.raises(ValueError, match="only supported with PARDISO and UMFPACK"):
+    with pytest.raises(ValueError, match="only supported with PARDISO, UMFPACK, and KLU"):
         next(fsmlca)
 
 
@@ -284,7 +284,7 @@ def test_calculation_with_different_chunk_sizes(
         # Mock the PyPardisoSolver and PYPARDISO flag
         with (
             patch("bw2calc.fast_supply_arrays.PYPARDISO", True),
-            patch("bw2calc.fast_supply_arrays.PyPardisoSolver", mock_pypardiso_solver),
+            patch("bw2calc.lca_base.PyPardisoSolver", mock_pypardiso_solver),
         ):
             result = fsmlca.calculate()
 
@@ -334,7 +334,7 @@ def test_calculation_with_normalization_and_weighting(
     # Mock the PyPardisoSolver
     with (
         patch("bw2calc.fast_supply_arrays.PYPARDISO", True),
-        patch("bw2calc.fast_supply_arrays.PyPardisoSolver", mock_pypardiso_solver),
+        patch("bw2calc.lca_base.PyPardisoSolver", mock_pypardiso_solver),
     ):
         result = fsmlca.calculate()
 

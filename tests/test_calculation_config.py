@@ -7,7 +7,6 @@ import pytest
 from scipy import sparse
 from stats_arrays import LognormalUncertainty
 
-import bw2calc.calculation_config as cc
 from bw2calc import (
     LCA,
     PYPARDISO,
@@ -121,8 +120,7 @@ def test_extra_fields_forbidden():
         CalculationConfig(matrices={"biosphere_matrix": {"use_distribution": True}})
 
 
-def test_derive_group_seeds_passed(monkeypatch):
-    monkeypatch.setattr(cc, "MU_DERIVE_GROUP_SEEDS", True)
+def test_derive_group_seeds_passed():
     config = CalculationConfig(
         derive_group_seeds=False,
         matrices={"biosphere_matrix": {"derive_group_seeds": True}},
@@ -131,11 +129,7 @@ def test_derive_group_seeds_passed(monkeypatch):
     assert config.matrix_kwargs("biosphere_matrix")["derive_group_seeds"] is True
 
 
-def test_derive_group_seeds_needs_new_matrix_utils(monkeypatch):
-    monkeypatch.setattr(cc, "MU_DERIVE_GROUP_SEEDS", False)
-    with pytest.raises(ValueError, match="matrix_utils >= 0.10"):
-        CalculationConfig(derive_group_seeds=True).matrix_kwargs("technosphere_matrix")
-    # Not set, so not passed on
+def test_derive_group_seeds_not_passed_if_not_set():
     assert "derive_group_seeds" not in CalculationConfig().matrix_kwargs("technosphere_matrix")
 
 
@@ -224,7 +218,6 @@ def test_multi_lca_calculation_config():
 # https://github.com/brightway-lca/brightway2-calc/issues/189
 
 
-@pytest.mark.skipif(not cc.MU_DERIVE_GROUP_SEEDS, reason="Needs matrix_utils >= 0.10")
 def test_derive_group_seeds_independent_draws():
     lca = LCA(
         {1: 1},
@@ -236,7 +229,6 @@ def test_derive_group_seeds_independent_draws():
     assert abs(np.corrcoef(np.log(samples.T))[0, 1]) < 0.3
 
 
-@pytest.mark.skipif(not cc.MU_DERIVE_GROUP_SEEDS, reason="Needs matrix_utils >= 0.10")
 def test_derive_group_seeds_false_identical_draws():
     lca = LCA(
         {1: 1},
@@ -280,8 +272,7 @@ def test_matrices_invalid_dict_added_in_place():
         config.matrix_kwargs("biosphere_matrix")
 
 
-def test_matrix_explicit_none_overrides_global(monkeypatch):
-    monkeypatch.setattr(cc, "MU_DERIVE_GROUP_SEEDS", True)
+def test_matrix_explicit_none_overrides_global():
     config = CalculationConfig(
         seed=42,
         derive_group_seeds=False,
@@ -422,9 +413,13 @@ def test_deprecation_warning_points_at_caller_for_subclasses():
 # Iterative refinement
 
 
+# SuperLU is always installed, and `FastSupplyArraysMixin` uses it when it is chosen explicitly
+SUPERLU = {"direct_solver": "superlu"}
+
+
 @pytest.fixture
 def lu_solver_calls(monkeypatch):
-    """Solve with `lu_solver`, not PARDISO, and collect the keyword arguments it gets."""
+    """Collect the keyword arguments `lu_solver` gets."""
     calls = []
 
     def recording(matrix, **kwargs):
@@ -432,9 +427,7 @@ def lu_solver_calls(monkeypatch):
         return lu_solver(matrix, **kwargs)
 
     for module in (lca_base, fast_supply_arrays, iterative_lca):
-        monkeypatch.setattr(module, "PYPARDISO", False)
         monkeypatch.setattr(module, "lu_solver", recording)
-    monkeypatch.setattr(fast_supply_arrays, "UMFPACK", True)
     return calls
 
 
@@ -444,11 +437,13 @@ def test_iterative_refinement_default():
         MatrixConfig(iterative_refinement=False)
 
 
-@pytest.mark.parametrize("config, refine", [(None, True), ({"iterative_refinement": False}, False)])
+@pytest.mark.parametrize(
+    "config, refine", [(SUPERLU, True), ({**SUPERLU, "iterative_refinement": False}, False)]
+)
 def test_iterative_refinement_factorized_lci(lu_solver_calls, config, refine):
     lca = LCA({1: 1}, data_objs=[lognormal_datapackage()], calculation_config=config)
     lca.lci(factorize=True)
-    assert lu_solver_calls == [{"refine": refine}]
+    assert lu_solver_calls == [{"refine": refine, "solver": "superlu"}]
     expected = np.linalg.solve(lca.technosphere_matrix.toarray(), lca.demand_array)
     assert np.allclose(lca.supply_array, expected)
     lca.lci(demand={2: 1})
@@ -457,7 +452,9 @@ def test_iterative_refinement_factorized_lci(lu_solver_calls, config, refine):
     assert np.allclose(lca.supply_array, expected)
 
 
-@pytest.mark.parametrize("config, refine", [(None, True), ({"iterative_refinement": False}, False)])
+@pytest.mark.parametrize(
+    "config, refine", [(SUPERLU, True), ({**SUPERLU, "iterative_refinement": False}, False)]
+)
 def test_iterative_refinement_fast_supply_arrays(lu_solver_calls, config, refine):
     class FastLCA(LCA, FastSupplyArraysMixin):
         pass
@@ -466,7 +463,7 @@ def test_iterative_refinement_fast_supply_arrays(lu_solver_calls, config, refine
     lca.load_lci_data()
     lca.build_demand_array()
     result = lca.calculate_supply_arrays([lca.demand_array])
-    assert lu_solver_calls == [{"refine": refine}]
+    assert lu_solver_calls == [{"refine": refine, "solver": "superlu"}]
     expected = np.linalg.solve(lca.technosphere_matrix.toarray(), lca.demand_array)
     assert np.allclose(result[:, 0], expected)
 
@@ -476,11 +473,11 @@ def test_iterative_refinement_always_on_for_iterative_lca_reference(lu_solver_ca
     lca = IterativeLCA(
         {1: 1},
         data_objs=[lognormal_datapackage()],
-        calculation_config={"iterative_refinement": False},
+        calculation_config={**SUPERLU, "iterative_refinement": False},
     )
     lca.lci()
     assert lca.solver_stats["reference"] == 1
-    assert lu_solver_calls == [{"copy": False}]
+    assert lu_solver_calls == [{"copy": False, "solver": "superlu"}]
 
 
 needs_pardiso = pytest.mark.skipif(not PYPARDISO, reason="PARDISO not available")
@@ -510,7 +507,6 @@ def pardiso_solve_settings(monkeypatch):
             return super()._call_pardiso(A, b)
 
     monkeypatch.setattr(lca_base, "PyPardisoSolver", RecordingSolver)
-    monkeypatch.setattr(fast_supply_arrays, "PyPardisoSolver", RecordingSolver)
     return settings
 
 
@@ -563,6 +559,25 @@ def test_iterative_refinement_pardiso_fast_supply_arrays(config, refined, pardis
     assert pardiso_solve_settings == [expected_setting]
     expected = np.linalg.solve(lca.technosphere_matrix.toarray(), lca.demand_array)
     assert np.allclose(result[:, 0], expected)
+
+
+@needs_pardiso
+def test_iterative_refinement_pardiso_fast_supply_arrays_then_lci(pardiso_solve_settings):
+    """`calculate_supply_arrays` shares the object's solver with `lci`, which still refines."""
+
+    class FastLCA(LCA, FastSupplyArraysMixin):
+        pass
+
+    lca = FastLCA(
+        {1: 1},
+        data_objs=[lognormal_datapackage()],
+        calculation_config={"iterative_refinement": False},
+    )
+    lca.load_lci_data()
+    lca.build_demand_array()
+    lca.calculate_supply_arrays([lca.demand_array])
+    lca.lci()
+    assert pardiso_solve_settings == [(1, 0), (1, mkl_max_refinement_steps())]
 
 
 @needs_pardiso

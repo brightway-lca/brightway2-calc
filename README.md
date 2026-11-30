@@ -17,8 +17,8 @@ code is hosted on
 [Github](https://github.com/brightway-lca/brightway2-calc).
 
 The emphasis here has been on speed of solving the linear systems, for
-normal LCA calculations, graph traversal, or Monte Carlo uncertainty
-analysis.
+normal LCA calculations or Monte Carlo uncertainty analysis. Graph
+traversal is in [bw_graph_tools](https://github.com/brightway-lca/bw_graph_tools).
 
 Relies on [bw_processing](https://github.com/brightway-lca/bw_processing)
 for input array formatting.

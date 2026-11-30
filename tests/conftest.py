@@ -60,6 +60,7 @@ def no_solvers_available():
             "pypardiso": None,
             "scikits.umfpack": None,
             "scikits": None,
+            "PyKLU": None,
         },
     ):
         # Patch the bw2calc module's solver flags in all places they're used
@@ -72,6 +73,7 @@ def no_solvers_available():
             patch("bw2calc.fast_supply_arrays.PYPARDISO", False),
             patch("bw2calc.fast_supply_arrays.UMFPACK", False),
             patch("bw2calc.utils.UMFPACK", False),
+            patch("bw2calc.utils.KLU", False),
             patch("bw2calc.lca_base.PYPARDISO", False),
             patch("bw2calc.lca.PYPARDISO", False),
             patch("bw2calc.multi_lca.PYPARDISO", False),

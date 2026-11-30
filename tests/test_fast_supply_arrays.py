@@ -1,6 +1,6 @@
 """Unit tests for FastSupplyArraysMixin."""
 
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -66,8 +66,9 @@ class TestCalculateSupplyArraysNoSolver:
         with (
             patch("bw2calc.fast_supply_arrays.PYPARDISO", False),
             patch("bw2calc.fast_supply_arrays.UMFPACK", False),
+            patch("bw2calc.utils.KLU", False),
         ):
-            with pytest.raises(ValueError, match="only supported with PARDISO and UMFPACK solvers"):
+            with pytest.raises(ValueError, match="only supported with PARDISO, UMFPACK, and KLU"):
                 basic_lca.calculate_supply_arrays(demand_arrays)
 
 
@@ -198,7 +199,7 @@ class TestCalculateSupplyArraysPARDISO:
             demand_arrays.append(demand)
 
         with (
-            patch("bw2calc.fast_supply_arrays.PyPardisoSolver", mock_pypardiso_solver),
+            patch("bw2calc.lca_base.PyPardisoSolver", mock_pypardiso_solver),
             patch("bw2calc.fast_supply_arrays.PYPARDISO", True),
         ):
             result = basic_lca.calculate_supply_arrays(demand_arrays)
@@ -216,7 +217,7 @@ class TestCalculateSupplyArraysPARDISO:
         demand_arrays = [demand]
 
         with (
-            patch("bw2calc.fast_supply_arrays.PyPardisoSolver", mock_pypardiso_solver),
+            patch("bw2calc.lca_base.PyPardisoSolver", mock_pypardiso_solver),
             patch("bw2calc.fast_supply_arrays.PYPARDISO", True),
         ):
             result = basic_lca.calculate_supply_arrays(demand_arrays)
@@ -243,36 +244,13 @@ class TestCalculateSupplyArraysPARDISO:
             demand_arrays.append(demand)
 
         with (
-            patch("bw2calc.fast_supply_arrays.PyPardisoSolver", mock_pypardiso_solver),
+            patch("bw2calc.lca_base.PyPardisoSolver", mock_pypardiso_solver),
             patch("bw2calc.fast_supply_arrays.PYPARDISO", True),
         ):
             result = basic_lca.calculate_supply_arrays(demand_arrays)
 
             # Check result shape
             assert result.shape == (basic_lca.technosphere_matrix.shape[0], 3)
-
-    @pytest.mark.parametrize("fails", [False, True])
-    def test_calculate_supply_arrays_pardiso_frees_memory(
-        self, basic_lca, only_pypardiso_available, mock_pypardiso_solver, fails
-    ):
-        """Test that MKL's memory is released after the solves, also when one fails."""
-        solver = mock_pypardiso_solver()
-        if fails:
-            solver._call_pardiso = Mock(side_effect=RuntimeError("solve failed"))
-        demand = np.zeros(len(basic_lca.dicts.product))
-        demand[basic_lca.dicts.product[1]] = 1.0
-
-        with (
-            patch("bw2calc.fast_supply_arrays.PyPardisoSolver", return_value=solver),
-            patch("bw2calc.fast_supply_arrays.PYPARDISO", True),
-        ):
-            if fails:
-                with pytest.raises(RuntimeError, match="solve failed"):
-                    basic_lca.calculate_supply_arrays([demand])
-            else:
-                basic_lca.calculate_supply_arrays([demand])
-
-        solver.free_memory.assert_called_once_with(everything=True)
 
 
 class TestCalculateSupplyArraysEdgeCases:
@@ -281,7 +259,7 @@ class TestCalculateSupplyArraysEdgeCases:
     def test_empty_demand_arrays(self, basic_lca, only_pypardiso_available, mock_pypardiso_solver):
         """Test calculate_supply_arrays with empty demand_arrays list."""
         with (
-            patch("bw2calc.fast_supply_arrays.PyPardisoSolver", mock_pypardiso_solver),
+            patch("bw2calc.lca_base.PyPardisoSolver", mock_pypardiso_solver),
             patch("bw2calc.fast_supply_arrays.PYPARDISO", True),
         ):
             # Empty list should return array with shape (n_rows, 0)
@@ -335,9 +313,33 @@ class TestCalculateSupplyArraysSparse:
         demands = sparse.csr_matrix(np.ones((5, len(basic_lca.dicts.product))))
 
         with (
-            patch("bw2calc.fast_supply_arrays.PyPardisoSolver", mock_pypardiso_solver),
+            patch("bw2calc.lca_base.PyPardisoSolver", mock_pypardiso_solver),
             patch("bw2calc.fast_supply_arrays.PYPARDISO", True),
         ):
             result = basic_lca.calculate_supply_arrays(demands)
 
         assert result.shape == (basic_lca.technosphere_matrix.shape[0], 5)
+
+
+def test_pardiso_uses_own_solver(basic_lca, only_pypardiso_available, mock_pypardiso_solver):
+    """The forward solve keeps its factorization in the object's own solver, so that callers
+    can read its state, e.g. ``iparm[13]``, afterwards, and it isn't reallocated (#202)."""
+    demand = np.zeros(len(basic_lca.dicts.product))
+    demand[basic_lca.dicts.product[1]] = 1.0
+    created = []
+
+    def factory():
+        created.append(mock_pypardiso_solver())
+        return created[-1]
+
+    with (
+        patch("bw2calc.lca_base.PyPardisoSolver", factory),
+        patch("bw2calc.lca_base.PYPARDISO", True),
+        patch("bw2calc.fast_supply_arrays.PYPARDISO", True),
+    ):
+        basic_lca.calculate_supply_arrays([demand])
+        basic_lca.calculate_supply_arrays([demand])
+
+    assert len(created) == 1
+    assert basic_lca._pardiso_solver is created[0]
+    assert basic_lca._used_pypardiso

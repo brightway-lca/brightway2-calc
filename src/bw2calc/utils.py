@@ -1,6 +1,6 @@
 import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator, Optional, Union
 
 import bw_processing as bwp
 import numpy as np
@@ -10,8 +10,22 @@ from fsspec.implementations.zip import ZipFileSystem
 from scipy import sparse
 from scipy.sparse.linalg import splu
 
-from bw2calc import UMFPACK
-from bw2calc.errors import InconsistentGlobalIndex, InvalidReferenceFlags, UnknownIndicesArray
+from bw2calc import KLU, PYPARDISO, UMFPACK
+from bw2calc.errors import (
+    InconsistentGlobalIndex,
+    InvalidReferenceFlags,
+    SharedIndicesArray,
+    SolverNotAvailable,
+    UnknownIndicesArray,
+)
+
+# In the order "auto" tries them; SuperLU, from scipy, is always available.
+DIRECT_SOLVERS = ("pardiso", "umfpack", "klu", "superlu")
+INSTALL_HINTS = {
+    "pardiso": "install pypardiso (x86_64 only)",
+    "umfpack": "install scikit-umfpack, e.g. from conda-forge",
+    "klu": "install pyklu, e.g. with `pip install bw2calc[solvers]`",
+}
 
 
 def get_seed(seed=None):
@@ -65,7 +79,13 @@ class GlobalIndexFilter:
     by a filtered package. An array which was not registered raises ``UnknownIndicesArray``,
     instead of being used unfiltered, which would add regionalized factors to the global ones.
     This happens to a group whose indices ``matrix_utils`` copies first (with ``transpose``,
-    which characterization matrices don't use)."""
+    which characterization matrices don't use).
+
+    Groups which share one indices array object (possible only for datapackages built in
+    memory from the same array; arrays loaded from disk are separate objects) can't be told
+    apart. Registering such an array again with a different ``global_index`` raises
+    ``SharedIndicesArray``; registering it again with the same value (e.g. the same package
+    twice) is fine."""
 
     def __init__(self, matrix: str = "characterization_matrix"):
         self.matrix = matrix
@@ -84,9 +104,19 @@ class GlobalIndexFilter:
             .resources
         ):
             array, _ = package.get_resource(resource["name"])
+            global_index = resource.get("global_index")
             if id(array) not in self.by_array:
                 self.arrays.append(array)
-            self.by_array[id(array)] = resource.get("global_index")
+                self.by_array[id(array)] = global_index
+            elif self.by_array[id(array)] != global_index:
+                raise SharedIndicesArray(
+                    f"Resource `{resource['name']}` of `{self.matrix}` has `global_index` "
+                    f"{global_index}, but its indices array is the same object as that of a "
+                    f"group with `global_index` {self.by_array[id(array)]}. The filter finds "
+                    "a group by its indices array, so it can't filter these groups with "
+                    "their own values. Give each datapackage its own indices array, e.g. "
+                    "`indices_array=indices.copy()`."
+                )
 
     def through(self, packages: Iterable[bwp.DatapackageBase]) -> Iterator[bwp.DatapackageBase]:
         """Yield ``packages`` unchanged, after registering each one."""
@@ -195,38 +225,129 @@ def relative_residual(matrix: Any, solution: Any, rhs: Any) -> np.ndarray:
     return np.divide(residual, scale, out=residual.copy(), where=scale > 0)
 
 
-def lu_solver(
-    matrix: Any, copy: bool = True, refine: bool = True
-) -> Callable[[np.ndarray], np.ndarray]:
-    """Factorize the square sparse ``matrix`` ``A`` with UMFPACK, if installed, or SuperLU,
-    and return a function which solves ``A x = b`` for a 1-d ``b``. Not for PARDISO, which
-    has its own factorization.
+def estimate_forward_error(
+    matrix: Any, solution: Any, rhs: Any, solve: Callable[[np.ndarray], np.ndarray]
+) -> np.ndarray:
+    """Estimated relative forward error ``||x - matrix^-1 rhs|| / ||x||`` for each column.
 
-    This factorizes ``A^T`` and solves the transposed system ``(A^T)^T x = b``, instead of
-    factorizing ``A``. Both are correct, but LU factorization picks a column ordering to
-    limit fill-in, and technosphere matrices have far less fill transposed. On ecoinvent
-    3.9 cutoff (21,255 x 21,255), single-threaded, factorizing ``A`` took 52 s with
-    SuperLU and 3.2 s with UMFPACK, and ``A^T`` took 1.7 s and 0.3 s, with 8.6x fewer
+    The error is estimated as ``||solve(rhs - matrix @ x)|| / ||x||``, i.e. the size of one
+    step of iterative refinement, where ``solve`` solves with ``matrix``, usually with the
+    factorization which gave ``solution``.
+
+    A residual alone can't tell an accurate solution from a wrong one. In badly scaled
+    matrices like ecoinvent, with entries up to 1e10, the rounding error of ``matrix @ x`` gives
+    relative residuals of 1e-7 for solutions which are accurate to 1e-10. And for a nearly
+    singular matrix, a direct solver returns a solution with a tiny backward error, but far
+    from the true one. The correction amplifies the residual by ``matrix^-1``, as the error is,
+    so it catches the second case without rejecting the first.
+
+    Columns where ``x`` is zero have an error of zero if the correction is zero too, and
+    infinity otherwise. Columns where ``x`` has a NaN or infinite entry have an error of NaN,
+    whatever ``solve`` returns for their residual, so that they never pass a
+    ``error <= tolerance`` check.
+
+    Returns a 1-d array with one value per column of ``rhs``."""
+    rhs = as_columns(rhs)
+    solution = as_columns(solution)
+    with np.errstate(invalid="ignore", over="ignore"):
+        correction = as_columns(solve(rhs - matrix @ solution))
+        error = np.linalg.norm(correction, axis=0)
+        norm = np.linalg.norm(solution, axis=0)
+        # Not `norm > 0` alone: an infinite norm would give an error of zero
+        usable = np.isfinite(norm) & (norm > 0)
+        return np.where(
+            usable,
+            error / np.where(usable, norm, 1),
+            np.where(
+                ~np.isfinite(norm) | np.isnan(error), np.nan, np.where(error == 0, 0.0, np.inf)
+            ),
+        )
+
+
+def resolve_direct_solver(
+    choice: str = "auto",
+    *,
+    pardiso: Optional[bool] = None,
+    umfpack: Optional[bool] = None,
+    klu: Optional[bool] = None,
+) -> str:
+    """The direct solver to use for ``choice``, one of ``"auto"`` or ``DIRECT_SOLVERS``.
+
+    ``"auto"`` picks the first installed solver of PARDISO, UMFPACK, KLU, and SuperLU, which
+    is always installed. Any other choice is returned as is, or raises
+    ``SolverNotAvailable`` if it isn't installed.
+
+    ``pardiso``, ``umfpack``, and ``klu`` say whether that solver is installed; ``None``
+    uses ``PYPARDISO``, ``UMFPACK``, and ``KLU`` from ``bw2calc``. Modules which test for an
+    installed solver with their own flags pass them here."""
+    installed = {
+        "pardiso": PYPARDISO if pardiso is None else pardiso,
+        "umfpack": UMFPACK if umfpack is None else umfpack,
+        "klu": KLU if klu is None else klu,
+        "superlu": True,
+    }
+    if choice == "auto":
+        return next(name for name in DIRECT_SOLVERS if installed[name])
+    if choice not in installed:
+        raise ValueError(f"Unknown direct solver {choice!r}; use 'auto' or one of {DIRECT_SOLVERS}")
+    if not installed[choice]:
+        raise SolverNotAvailable(
+            f"The direct solver {choice!r} isn't installed; {INSTALL_HINTS[choice]}, or choose "
+            "another `CalculationConfig.direct_solver`"
+        )
+    return choice
+
+
+def lu_solver(
+    matrix: Any,
+    copy: bool = True,
+    refine: bool = True,
+    solver: str = "auto",
+    transpose: bool = False,
+) -> Callable[[np.ndarray], np.ndarray]:
+    """Factorize the square sparse ``matrix`` ``A`` with UMFPACK, KLU, or SuperLU, and return
+    a function which solves ``A x = b`` for a 1-d ``b``. Not for PARDISO, which has its own
+    factorization.
+
+    ``solver`` is ``"umfpack"``, ``"klu"``, ``"superlu"``, or ``"auto"``, the first of these
+    which is installed; see ``resolve_direct_solver``. ``transpose=True`` solves
+    ``A^T x = b`` instead.
+
+    UMFPACK and SuperLU factorize ``A^T`` and solve the transposed system ``(A^T)^T x = b``,
+    instead of factorizing ``A``. Both are correct, but LU factorization picks a column
+    ordering to limit fill-in, and technosphere matrices have far less fill transposed. On
+    ecoinvent 3.9 cutoff (21,255 x 21,255), single-threaded, factorizing ``A`` took 52 s
+    with SuperLU and 3.2 s with UMFPACK, and ``A^T`` took 1.7 s and 0.3 s, with 8.6x fewer
     nonzeros in the SuperLU factors, so each solve is faster too; see
     https://github.com/brightway-lca/brightway2-calc/issues/176. ``scipy``'s ``spsolve``
     does the same with a CSR matrix, so this is also what ``LCA`` does without
     ``factorize=True``. Don't use ``scipy.sparse.linalg.factorized(A.tocsc())``, which
-    factorizes ``A``.
+    factorizes ``A``. With ``transpose=True``, they factorize ``A^T`` too, and solve with it
+    directly. pyklu can't solve with the transpose of its factors, so KLU factorizes ``A``,
+    or ``A^T`` for ``transpose=True``; its fill-reducing ordering, AMD on the pattern of
+    ``A + A^T`` in each block of the block triangular form, is the same for both.
 
     Matrix formats: SuperLU and UMFPACK both factorize CSC matrices, and UMFPACK fails on
     CSR; see https://github.com/brightway-lca/brightway2-calc/issues/132. The CSC form of
     ``A^T`` has the same arrays as the CSR form of ``A``, which is what ``LCA`` builds, so
     ``matrix.tocsr().T`` is CSC without any conversion. Other formats are converted to CSR
-    first.
+    first. KLU always gets its own CSC copy, with int32 indices.
 
     :param copy: UMFPACK reads the matrix again in each solve for iterative refinement, so
         by default it gets a copy of ``matrix``. Pass ``False`` for a matrix which is never
         changed after this call, to skip that copy. No copy is needed, or made, if ``refine``
-        is ``False``, or with SuperLU.
+        is ``False``, or with SuperLU or KLU.
     :param refine: UMFPACK's iterative refinement (two steps by default) is most of each
         solve. ``False`` skips it, which is about 3x faster with reference BLAS or OpenBLAS
         but can lose accuracy on badly scaled matrices; see
-        https://github.com/brightway-lca/brightway2-calc/issues/184. Ignored by SuperLU."""
+        https://github.com/brightway-lca/brightway2-calc/issues/184. Ignored by SuperLU and
+        KLU, which don't refine."""
+    if solver == "pardiso":
+        raise ValueError("`lu_solver` doesn't factorize with PARDISO")
+    solver = resolve_direct_solver(solver, pardiso=False)
+    if solver == "klu":
+        return _klu_solver(matrix.T if transpose else matrix)
+
     # CSC, and a view on `matrix`'s arrays if it is CSR.
     transposed = matrix.tocsr().T
     if transposed.dtype != np.float64 or not transposed.has_canonical_format:
@@ -240,11 +361,12 @@ def lu_solver(
         transposed.sum_duplicates()
         transposed.sort_indices()
 
-    if not UMFPACK:
+    if solver == "superlu":
         # `splu` copies the values into its factors, and `solve` doesn't read the matrix
         # again, so changes to `matrix` afterwards don't matter.
         factorization = splu(transposed)
-        return lambda b: factorization.solve(b, trans="T")
+        trans = "N" if transpose else "T"
+        return lambda b: factorization.solve(b, trans=trans)
 
     import scikits.umfpack as umfpack  # noqa: PLC0415
 
@@ -265,12 +387,13 @@ def lu_solver(
     if not refine:
         context.control[umfpack.UMFPACK_IRSTEP] = 0
     context.numeric(transposed)
+    # `UMFPACK_At` solves with the transpose of the factorized `A^T`, i.e. `A`.
+    system = umfpack.UMFPACK_A if transpose else umfpack.UMFPACK_At
 
     def solve(b: np.ndarray) -> np.ndarray:
-        # `UMFPACK_At` solves with the transpose of the factorized `A^T`, i.e. `A`.
         # Ignoring warnings as `scipy` does; see scipy/scipy#16523.
         with np.errstate(divide="ignore", invalid="ignore"):
-            return context.solve(umfpack.UMFPACK_At, transposed, b, autoTranspose=False)
+            return context.solve(system, transposed, b, autoTranspose=False)
 
     return solve
 
@@ -286,6 +409,35 @@ def no_pardiso_refinement(solver: Any) -> None:
     pivots were perturbed (``iparm[13] > 0``); in MKL 2024 and older, 0 is also the default."""
     solver.iparm[0] = 1
     solver.iparm[7] = 0
+
+
+def _klu_solver(matrix: Any) -> Callable[[np.ndarray], np.ndarray]:
+    """Factorize ``matrix`` with KLU (pyklu), and return a function which solves
+    ``matrix @ x = b`` for a 1-d or 2-d ``b``."""
+    from PyKLU import Klu  # noqa: PLC0415
+
+    # pyklu needs a `csc_matrix`, not a `csc_array`, with int32 indices, and KLU doesn't
+    # accept duplicate entries. A copy, so that none of this changes `matrix`; KLU copies
+    # the values into its factors, so later changes to `matrix` don't matter either.
+    csc = sparse.csc_matrix(matrix, dtype=np.float64, copy=True)
+    csc.sum_duplicates()
+    if max(csc.nnz, csc.shape[0]) > np.iinfo(np.int32).max:
+        raise ValueError("KLU (pyklu) only supports matrices with int32 indices")
+    csc.indices = csc.indices.astype(np.int32)
+    csc.indptr = csc.indptr.astype(np.int32)
+    factorization = Klu(csc)
+
+    # pyklu doesn't report a failed factorization, e.g. of a singular matrix: each solve
+    # then prints "klu_solve failed" and returns `b` unchanged. A failed solve leaves a
+    # random `b` exactly as it was; a successful one only does if `A b = b`.
+    if csc.shape[0]:
+        probe = np.random.default_rng(42).random(csc.shape[0])
+        if np.array_equal(factorization.solve(probe), probe) and not np.allclose(
+            csc @ probe, probe
+        ):
+            raise RuntimeError("KLU couldn't factorize the matrix; it is probably singular")
+
+    return factorization.solve
 
 
 def reference_entries(mapped_matrix) -> tuple:
@@ -351,3 +503,137 @@ def production_pivot_map(rows: np.ndarray, cols: np.ndarray, shape: tuple) -> np
             )
         )
     return pivot_rows
+
+
+class _EntryPositions:
+    """Where the values of each resource group of a ``MappedMatrix`` go in ``matrix.data``.
+
+    ``groups`` has one ``(positions, inverse, counts)`` tuple per resource group: ``positions``
+    are the indices in ``matrix.data`` the group writes to, or ``None`` for an empty group. For
+    a group which sums duplicates, ``positions`` are unique, ``inverse`` gives the index in
+    ``positions`` of each of the group's values, and ``counts`` the number of values summed
+    into each position; otherwise ``inverse`` is ``None`` and ``counts`` is 1.
+
+    Only valid while the structure of the matrix is the same; see ``matches``."""
+
+    def __init__(self, mapped_matrix):
+        matrix = mapped_matrix.matrix
+        # Copies, as these arrays can be changed in place
+        self.indptr, self.indices = matrix.indptr.copy(), matrix.indices.copy()
+
+        # Stored entries as sorted integer keys, built once for all groups
+        n_cols = matrix.shape[1]
+        stored_rows = np.repeat(np.arange(matrix.shape[0], dtype=np.int64), np.diff(matrix.indptr))
+        keys = stored_rows * n_cols + matrix.indices.astype(np.int64)
+        order = np.argsort(keys, kind="stable")
+        keys = keys[order]
+
+        def find(rows, cols):
+            wanted = np.asarray(rows, dtype=np.int64) * n_cols + np.asarray(cols, dtype=np.int64)
+            return order[np.searchsorted(keys, wanted)]
+
+        self.groups = []
+        for group in mapped_matrix.groups:
+            if group.empty:
+                self.groups.append((None, None, None))
+            elif group.aggregate:
+                self.groups.append(
+                    np.unique(
+                        find(group.row_masked, group.col_masked),
+                        return_inverse=True,
+                        return_counts=True,
+                    )
+                )
+            else:
+                pos = find(group.row_matrix, group.col_matrix)
+                self.groups.append((pos, None, np.ones(len(pos), dtype=np.int64)))
+
+    def matches(self, matrix) -> bool:
+        """Whether ``matrix`` still stores the same entries in the same order."""
+        return np.array_equal(self.indptr, matrix.indptr) and np.array_equal(
+            self.indices, matrix.indices
+        )
+
+
+ROUND_OFF = "round-off"
+
+
+def snap_cancelled_entries(
+    mapped_matrix, tolerance: Union[float, str] = ROUND_OFF, positions: Any = None
+) -> tuple:
+    """Set the entries of ``mapped_matrix.matrix`` which cancel to round-off residue to zero.
+
+    For example, a process making 1.0 of a product and taking back 0.7, 0.2 and 0.1 sums to
+    about 1e-17 instead of 0, which no solver sees as singular. The entries stay stored, so the
+    sparsity pattern doesn't change.
+
+    An entry is compared to its *gross*, the sum of the magnitudes of the values that built it.
+    With ``tolerance="round-off"``, the default, it is cancelled if its net value could be
+    nothing but the round-off error of that sum: at most ``(n - 1) * eps * gross``, where ``n``
+    is the number of values and ``eps`` the float64 machine epsilon. This is twice the bound
+    on the error of adding ``n`` floats in any order, so a net value above it is certainly not
+    zero, and is kept. An entry built from one value is never cancelled. This bound doesn't
+    cover errors already in the values, such as allocation factors which were calculated
+    elsewhere and don't sum to exactly one. For those, ``tolerance`` can be a float: then an
+    entry is cancelled if its net value is at most ``tolerance * gross``, which for 1e-12 also
+    drops real values with fewer than about four significant digits left.
+
+    Gross and ``n`` are built the way matrix_utils builds the matrix: values of a group which
+    sums duplicates (``sum_intra_duplicates``) are added up per entry, and a group whose package
+    has ``sum_inter_duplicates`` adds to those of earlier groups, while one without replaces
+    them. ``NaN`` values, which matrix_utils doesn't insert, are skipped. Entries with an
+    infinite value are never set to zero.
+
+    ``positions`` is the cache returned by an earlier call on the same ``mapped_matrix``, as
+    the positions of each group's entries in ``matrix.data`` don't normally change between
+    iterations. It is rebuilt if the stored entries of the matrix did change.
+
+    Returns ``(rows, cols, positions)``: the matrix indices of the entries set to zero, and the
+    cache for the next call. Only works on CSR matrices; other formats are left as they are."""
+    if isinstance(tolerance, str) and tolerance != ROUND_OFF:
+        raise ValueError(f"`tolerance` must be a number or '{ROUND_OFF}', not '{tolerance}'")
+    matrix = mapped_matrix.matrix
+    empty = np.array([], dtype=np.int64)
+    if getattr(matrix, "format", None) != "csr":
+        return empty, empty, positions
+
+    if positions is None or not positions.matches(matrix):
+        positions = _EntryPositions(mapped_matrix)
+
+    gross = np.zeros(len(matrix.data))
+    # Number of values summed into each entry
+    count = np.zeros(len(matrix.data), dtype=np.int64)
+    for group, (pos, inverse, counts) in zip(mapped_matrix.groups, positions.groups):
+        if pos is None or not len(pos):
+            continue
+        values = np.abs(group.data_current)
+        if inverse is not None:
+            # Gross of each entry of a group which sums duplicates; much faster than
+            # ``np.add.at``, and the work depends on the size of the group, not the matrix
+            values = np.bincount(inverse, weights=values, minlength=len(pos))
+        keep = ~np.isnan(values)
+        pos, values, counts = pos[keep], values[keep], counts[keep]
+        if group.package.metadata["sum_inter_duplicates"]:
+            # Like ``matrix[row, col] += data`` in matrix_utils
+            gross[pos] += values
+            count[pos] += counts
+        else:
+            gross[pos] = values
+            count[pos] = counts
+
+    net = matrix.data
+    if tolerance == ROUND_OFF:
+        # Adding n floats in any order is off by at most (n - 1) * u * gross to first order,
+        # with unit round-off u = eps / 2; using eps leaves a factor of two
+        limit = np.maximum(count - 1, 0) * np.finfo(np.float64).eps * gross
+    else:
+        limit = tolerance * gross
+    with np.errstate(invalid="ignore"):
+        # An infinite value makes gross infinite too; it isn't a cancellation
+        cancelled = (net != 0) & (gross > 0) & np.isfinite(gross) & (np.abs(net) <= limit)
+    if not cancelled.any():
+        return empty, empty, positions
+    net[cancelled] = 0.0
+    index = np.flatnonzero(cancelled)
+    rows = np.searchsorted(matrix.indptr, index, side="right") - 1
+    return rows.astype(np.int64), matrix.indices[index].astype(np.int64), positions

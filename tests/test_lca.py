@@ -271,10 +271,15 @@ def test_spsolve_without_pypardiso_creates_no_solver():
     lca = LCA.__new__(LCA)
     spsolve = Mock(return_value=np.ones(2))
 
-    with patch("bw2calc.lca_base.PYPARDISO", False), patch("bw2calc.lca_base.spsolve", spsolve):
+    with (
+        patch("bw2calc.lca_base.PYPARDISO", False),
+        patch("bw2calc.utils.UMFPACK", False),
+        patch("bw2calc.utils.KLU", False),
+        patch("bw2calc.lca_base.scipy_spsolve", spsolve),
+    ):
         lca._spsolve("matrix", "rhs")
 
-    spsolve.assert_called_once_with("matrix", "rhs")
+    spsolve.assert_called_once_with("matrix", "rhs", use_umfpack=False)
     assert lca._pardiso_solver is None
 
 

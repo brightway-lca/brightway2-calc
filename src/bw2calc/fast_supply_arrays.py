@@ -4,19 +4,20 @@ import numpy as np
 from scipy import sparse
 
 from bw2calc import PYPARDISO, UMFPACK
-from bw2calc.lca_base import _release_pardiso_solver
-from bw2calc.utils import lu_solver, no_pardiso_refinement
+from bw2calc.utils import lu_solver, no_pardiso_refinement, resolve_direct_solver
 
-if PYPARDISO:
-    from pypardiso.pardiso_wrapper import PyPardisoSolver
-else:
-    PyPardisoSolver = None
+NO_FAST_SOLVER = (
+    "`FastSupplyArraysMixin` only supported with PARDISO, UMFPACK, and KLU solvers, or with "
+    'SuperLU chosen explicitly (`CalculationConfig(direct_solver="superlu")`)'
+)
 
 
 class FastSupplyArraysMixin:
     """Mixin class for `LCA` which allows for fast calculations of multiple inventories.
 
-    Requires either `scikits-umfpack` or `pypardiso`. Must be mixed into an `LCA` class."""
+    Uses the direct solver chosen by ``calculation_config.direct_solver``. SuperLU is only
+    used if chosen explicitly, as it is much slower: ``"auto"`` without PARDISO, UMFPACK, or
+    KLU raises an error. Must be mixed into an `LCA` class."""
 
     chunk_size = 50
 
@@ -39,14 +40,19 @@ class FastSupplyArraysMixin:
 
         Returns a numpy array with dimensions `[process scaling amounts, demands]`. `demands` are
         given in the same order as in `demands`."""
-        if PYPARDISO:
+        solver = self._fast_direct_solver()
+        if solver == "pardiso":
             return self._calculate_pardiso(demands)
-        elif UMFPACK:
-            return self._calculate_umfpack(demands)
-        else:
-            raise ValueError(
-                "`FastSupplyArraysMixin` only supported with PARDISO and UMFPACK solvers"
-            )
+        return self._calculate_factorized(demands, solver)
+
+    def _fast_direct_solver(self) -> str:
+        """The direct solver for ``calculation_config.direct_solver``; raises if that is
+        ``"auto"`` and only SuperLU is installed."""
+        choice = self.calculation_config.direct_solver
+        solver = resolve_direct_solver(choice, pardiso=PYPARDISO, umfpack=UMFPACK)
+        if solver == "superlu" and choice == "auto":
+            raise ValueError(NO_FAST_SOLVER)
+        return solver
 
     def _demand_chunks(self, demands, chunk_size: int) -> Iterator[np.ndarray]:
         """Yield dense demand arrays with dimensions ``[products, chunk_size]``."""
@@ -58,21 +64,24 @@ class FastSupplyArraysMixin:
             for start in range(0, len(demands), chunk_size):
                 yield np.vstack(demands[start : start + chunk_size]).T
 
-    def _calculate_umfpack(self, demands) -> np.ndarray:
+    def _calculate_factorized(self, demands, solver: str) -> np.ndarray:
         # There is no speed up here, but it's convenient to have the same API
         supply_array = np.zeros((self.technosphere_matrix.shape[0], demands_count(demands)))
         if not supply_array.shape[1]:
             # Return empty array with correct shape when no demands provided
             return supply_array
 
-        # Factorizes `A^T`, which is much faster than `A`; see `lu_solver`.
-        solver = lu_solver(
-            self.technosphere_matrix, refine=self.calculation_config.iterative_refinement
+        # With UMFPACK and SuperLU, factorizes `A^T`, which is much faster than `A`; see
+        # `lu_solver`.
+        solve = lu_solver(
+            self.technosphere_matrix,
+            refine=self.calculation_config.iterative_refinement,
+            solver=solver,
         )
         index = 0
         for chunk in self._demand_chunks(demands, self.chunk_size):
             for arr in chunk.T:
-                supply_array[:, index] = solver(arr)
+                supply_array[:, index] = solve(arr)
                 index += 1
 
         return supply_array
@@ -84,19 +93,25 @@ class FastSupplyArraysMixin:
 
         supply_arrays = []
 
-        solver = PyPardisoSolver()
+        # The object's own solver, not a new one per call: a new solver allocates MKL memory
+        # again in every Monte Carlo iteration, and its state, e.g. ``iparm[13]`` (the number
+        # of perturbed pivots, which shows a singular draw), is lost after the call.
+        # ``_delete_solver_state`` releases the factorization in ``next()``.
+        solver = self._own_pardiso_solver()
+        solver.factorize(self.technosphere_matrix)
+        previous = None
+        if not self.calculation_config.iterative_refinement:
+            previous = solver.iparm[[0, 7]]
+            no_pardiso_refinement(solver)
         try:
-            solver.factorize(self.technosphere_matrix)
-            if not self.calculation_config.iterative_refinement:
-                no_pardiso_refinement(solver)
-
             for demand_chunk in self._demand_chunks(demands, self.chunk_size):
                 b = solver._check_b(self.technosphere_matrix, demand_chunk)
                 solver.set_phase(33)
                 supply_arrays.append(solver._call_pardiso(self.technosphere_matrix, b))
         finally:
-            # Otherwise MKL keeps the factorization until the process ends
-            _release_pardiso_solver(solver)
+            if previous is not None:
+                # Later solves with this solver, e.g. `lci()`, keep their settings
+                solver.iparm[[0, 7]] = previous
 
         return np.hstack(supply_arrays)
 

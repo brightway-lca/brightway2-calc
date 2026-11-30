@@ -92,6 +92,7 @@ class MultiLCA(LCABase):
     ):
         # Validation checks
         DemandsValidator(demands=demands)
+        self.cancelled_products = []
         self.calculation_config = resolve_calculation_config(
             calculation_config,
             seed_override=seed_override,
@@ -191,6 +192,8 @@ class MultiLCA(LCABase):
                             "utc": utc_now(),
                         },
                     )
+
+            self.snap_cancelled_technosphere_entries()
 
             if hasattr(self, "after_matrix_iteration"):
                 self.after_matrix_iteration()

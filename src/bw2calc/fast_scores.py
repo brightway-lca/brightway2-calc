@@ -1,15 +1,17 @@
 import warnings
-from typing import Optional
+from contextlib import contextmanager
+from typing import Callable, Iterator, Optional, Union
 
 import numpy as np
 import xarray
 from scipy import sparse
 
-from bw2calc import PYPARDISO, UMFPACK, factorized
-from bw2calc.errors import InaccurateSolution
-from bw2calc.fast_supply_arrays import FastSupplyArraysMixin
+from bw2calc import PYPARDISO, UMFPACK
+from bw2calc.errors import InaccurateSolution, SolverNotAvailable
+from bw2calc.fast_supply_arrays import FastSupplyArraysMixin, demands_count
+from bw2calc.iterative_lca import IterativeSolverMixin
 from bw2calc.multi_lca import MultiLCA
-from bw2calc.utils import as_columns, relative_residual
+from bw2calc.utils import as_columns, estimate_forward_error, lu_solver, resolve_direct_solver
 
 if PYPARDISO:
     from pypardiso.pardiso_wrapper import PyPardisoError, PyPardisoSolver
@@ -17,10 +19,24 @@ else:
     PyPardisoError, PyPardisoSolver = None, None
 
 DIRECTIONS = ("auto", "forward", "adjoint")
+LINEAR_SOLVERS = ("direct", "iterative", "auto")
+NO_FAST_SOLVER = (
+    "`FastScoresOnlyMultiLCA` only supported with PARDISO, UMFPACK, and KLU solvers, with "
+    'SuperLU chosen explicitly (`CalculationConfig(direct_solver="superlu")`), or with the '
+    'iterative solver in the forward direction (`linear_solver="iterative"`)'
+)
+SOLVER_LABELS = {"umfpack": "UMFPACK", "klu": "KLU", "superlu": "SuperLU"}
 DEFAULT_DIRECTION_WARNING = """The default `direction` of `FastScoresOnlyMultiLCA` will change from "forward" to "auto" in a future release.
 This calculation has more demands ({demands}) than impact category combinations ({categories}), so "auto" would use the faster adjoint direction.
 The scores are the same, but the adjoint direction doesn't calculate `supply_array`.
 Pass `direction="forward"` to keep the current behaviour, or `direction="auto"` to get the speedup now."""  # noqa: E501
+RESIDUAL_TOLERANCE_DEPRECATED = (
+    "`residual_tolerance` is deprecated, use `adjoint_max_error` instead. The adjoint solve is "
+    "now checked by its estimated forward error rather than its relative residual, which "
+    "rejected accurate solutions of badly scaled matrices such as ecoinvent "
+    "(https://github.com/brightway-lca/brightway2-calc/issues/188)."
+)
+_UNSET = object()
 STOCHASTIC_MATRICES = (
     "technosphere_matrix",
     "biosphere_matrix",
@@ -30,7 +46,7 @@ STOCHASTIC_MATRICES = (
 )
 
 
-class FastScoresOnlyMultiLCA(MultiLCA, FastSupplyArraysMixin):
+class FastScoresOnlyMultiLCA(IterativeSolverMixin, MultiLCA, FastSupplyArraysMixin):
     """Use chunking and pre-calculate as much as possible to optimize speed for multiple LCA
     calculations.
 
@@ -64,9 +80,48 @@ class FastScoresOnlyMultiLCA(MultiLCA, FastSupplyArraysMixin):
         raised if this would change the direction of a calculation. The adjoint direction
         doesn't yet support Monte Carlo or other iterated calculations (``use_arrays`` or
         ``use_distributions``); ``"auto"`` will use the forward direction in this case.
+    adjoint_max_error : float, optional
+        Maximum estimated relative forward error ``||y - y*|| / ||y||`` of each column of the
+        adjoint solution before raising ``InaccurateSolution``; see
+        :func:`~bw2calc.utils.estimate_forward_error`.
+        ``None`` disables the check. Default 1e-6, as ``max_error`` of the iterative solver.
     residual_tolerance : float, optional
-        Maximum relative residual of the adjoint solve before raising ``InaccurateSolution``.
-        ``None`` disables the check.
+        Deprecated alias of ``adjoint_max_error``.
+    linear_solver : str, optional
+        How the forward direction solves the technosphere system: ``"direct"`` (default)
+        factorizes the matrix once per calculation, and solves all demands with it;
+        ``"iterative"`` solves each demand as :class:`~bw2calc.iterative_lca.IterativeLCA`
+        does; ``"auto"`` uses ``"iterative"`` for Monte Carlo and other iterated
+        calculations with fewer than ``iterative_demand_threshold`` demands, and
+        ``"direct"`` otherwise. Not used in the adjoint direction.
+    iterative_demand_threshold : int, optional
+        Number of demands from which ``linear_solver="auto"`` solves directly. An iterative
+        solve costs about 1/8 of a factorization on ecoinvent-sized matrices, so the default
+        is 8.
+
+    The other keyword arguments of :class:`~bw2calc.iterative_lca.IterativeLCA`, e.g.
+    ``iter_solver``, ``rtol``, ``max_error``, or ``use_guess``, are accepted too, and apply
+    to the iterative solver.
+
+    Iterative solving
+    -----------------
+
+    With the iterative solver, the first solve is direct, and its factorization is kept as
+    the reference factorization. The other demands on the same matrix are solved directly
+    with it. In later Monte Carlo iterations, each demand is solved iteratively, with the
+    preconditioner and the reference factorization shared by all demands, the forward error
+    of each solution checked against the reference factorization, and the fallback stages
+    of ``IterativeLCA``. With ``use_guess``, each demand starts from its own solution in the
+    previous iteration, which is kept in ``guess`` (one column per demand, so a second copy
+    of ``supply_array``; pass ``use_guess=False`` to save this memory with many demands).
+    Failures of the iterative stages are counted per demand, so one hard demand is skipped
+    without affecting the others, and if a draw needs the direct fallback, it is factorized
+    once for all demands. ``solver_stats`` counts the solves done by each stage, over all
+    demands.
+
+    Call :meth:`reset_reference` to drop the reference factorization, e.g. after a rejected
+    draw became the reference; the next solve is direct again, and becomes the new
+    reference.
 
     """
 
@@ -75,22 +130,39 @@ class FastScoresOnlyMultiLCA(MultiLCA, FastSupplyArraysMixin):
         *args,
         chunk_size: int = 50,
         direction: Optional[str] = None,
-        residual_tolerance: Optional[float] = 1e-8,
+        adjoint_max_error: Optional[float] = 1e-6,
+        residual_tolerance=_UNSET,
+        linear_solver: str = "direct",
+        iterative_demand_threshold: int = 8,
         **kwargs,
     ):
         # Extract chunk_size before passing to super() to avoid it being consumed
         # by MultiLCA.__init__, then manually initialize mixin attributes
         super().__init__(*args, **kwargs)
         self.set_chunk_size(chunk_size)
+        self.linear_solver = linear_solver
+        self.iterative_demand_threshold = iterative_demand_threshold
 
         self.direction = "forward" if direction is None else direction
         self._default_direction = direction is None
-        self.residual_tolerance = residual_tolerance
+        self.adjoint_max_error = adjoint_max_error
+        if residual_tolerance is not _UNSET:
+            self.residual_tolerance = residual_tolerance
 
-        if UMFPACK:
-            warnings.warn(
-                """Using UMFPACK - the speedups in `FastSupplyArraysMixin` work better when using PARDISO"""  # noqa: E501
-            )
+        # The iterative solver doesn't use `FastSupplyArraysMixin`
+        if self.linear_solver != "iterative":
+            try:
+                solver = resolve_direct_solver(
+                    self.calculation_config.direct_solver, pardiso=PYPARDISO, umfpack=UMFPACK
+                )
+            except SolverNotAvailable:
+                # Raised again by the first solve
+                solver = None
+            if solver in SOLVER_LABELS and not self._superlu_by_default(solver):
+                warnings.warn(
+                    f"Using {SOLVER_LABELS[solver]} - the speedups in `FastSupplyArraysMixin` "
+                    "work better when using PARDISO"
+                )
 
     @property
     def direction(self) -> str:
@@ -104,6 +176,17 @@ class FastScoresOnlyMultiLCA(MultiLCA, FastSupplyArraysMixin):
             self._check_adjoint_supported()
         self._direction = value
         self._default_direction = False
+
+    @property
+    def linear_solver(self) -> str:
+        return self._linear_solver
+
+    @linear_solver.setter
+    def linear_solver(self, value: str) -> None:
+        # Not called `solver`: `_delete_solver_state` deletes a `solver` attribute.
+        if value not in LINEAR_SOLVERS:
+            raise ValueError(f"Invalid linear_solver: {value}; must be one of {LINEAR_SOLVERS}")
+        self._linear_solver = value
 
     def lci(self) -> None:
         raise NotImplementedError(
@@ -210,14 +293,18 @@ class FastScoresOnlyMultiLCA(MultiLCA, FastSupplyArraysMixin):
         ``redo_lci`` and Monte Carlo classes.
 
         """
-        if not (PYPARDISO or UMFPACK):
-            raise ValueError(
-                "`FastScoresOnlyMultiLCA` only supported with PARDISO and UMFPACK solvers"
-            )
+        # Checked before loading for the direct solver, so this fails fast; `"auto"` needs
+        # the loaded data to decide.
+        if self.linear_solver == "direct":
+            self._fast_direct_solver()
 
         if not hasattr(self, "technosphere_matrix"):
             self._load_datapackages()
             self.build_precalculated()
+
+        iterative = self._use_iterative(len(self.demand_keys)) and not self._use_adjoint()
+        if not iterative:
+            self._fast_direct_solver()
 
         # The setter checks this too, but `use_arrays`, `use_distributions`, or `selective_use`
         # can be changed after the direction is set
@@ -269,6 +356,75 @@ class FastScoresOnlyMultiLCA(MultiLCA, FastSupplyArraysMixin):
                 "The adjoint direction doesn't support `use_arrays` or `use_distributions` yet"
             )
 
+    @property
+    def residual_tolerance(self) -> Optional[float]:
+        warnings.warn(RESIDUAL_TOLERANCE_DEPRECATED, DeprecationWarning, stacklevel=2)
+        return self.adjoint_max_error
+
+    @residual_tolerance.setter
+    def residual_tolerance(self, value: Optional[float]) -> None:
+        warnings.warn(RESIDUAL_TOLERANCE_DEPRECATED, DeprecationWarning, stacklevel=2)
+        self.adjoint_max_error = value
+
+    def _use_iterative(self, demands: int) -> bool:
+        """Solve ``demands`` demands iteratively?"""
+        if self.linear_solver == "auto":
+            return self._is_stochastic() and demands < self.iterative_demand_threshold
+        return self.linear_solver == "iterative"
+
+    def calculate_supply_arrays(
+        self, demands: Union[list[np.ndarray], sparse.spmatrix, sparse.sparray]
+    ) -> np.ndarray:
+        """Calculate supply arrays with dimensions ``[activities, demands]``, with the
+        direct or iterative solver; see ``linear_solver``.
+
+        Only the object's own ``demand_matrix`` is warm-started; other demands don't use or
+        change ``guess``."""
+        if self._use_iterative(demands_count(demands)):
+            return self._calculate_iterative(demands)
+        return super().calculate_supply_arrays(demands)
+
+    def _calculate_iterative(self, demands) -> np.ndarray:
+        supply_array = np.zeros((self.technosphere_matrix.shape[0], demands_count(demands)))
+        # Warm starts and failure counts belong to the object's own demands. Without new
+        # matrix values there is nothing to warm start, so don't keep a second copy of the
+        # supply array.
+        own = demands is getattr(self, "demand_matrix", None)
+        keep_guess = own and self.use_guess and self._is_stochastic()
+        guess = self.guess if keep_guess else None
+        if guess is not None and guess.shape != supply_array.shape:
+            # A technosphere matrix of another shape.
+            guess = None
+
+        index = 0
+        # A draw which the iterative stages can't solve would otherwise be factorized
+        # again for every demand.
+        with self._shared_direct_factorization():
+            for chunk in self._demand_chunks(demands, self.chunk_size):
+                for demand in chunk.T:
+                    x0 = None if guess is None else np.array(guess[:, index])
+                    supply_array[:, index] = self.solve_with_iterative_strategy(
+                        np.ascontiguousarray(demand), x0, key=index if own else None
+                    )
+                    index += 1
+
+        if keep_guess:
+            self.guess = supply_array.copy()
+        return supply_array
+
+    def _superlu_by_default(self, solver: str) -> bool:
+        return solver == "superlu" and self.calculation_config.direct_solver == "auto"
+
+    def _fast_direct_solver(self) -> str:
+        """The direct solver for ``calculation_config.direct_solver``; raises if that is
+        ``"auto"`` and only SuperLU is installed, as SuperLU is much slower."""
+        solver = resolve_direct_solver(
+            self.calculation_config.direct_solver, pardiso=PYPARDISO, umfpack=UMFPACK
+        )
+        if self._superlu_by_default(solver):
+            raise ValueError(NO_FAST_SOLVER)
+        return solver
+
     def _use_adjoint(self) -> bool:
         if self.direction == "auto":
             return self._auto_is_adjoint()
@@ -278,21 +434,22 @@ class FastScoresOnlyMultiLCA(MultiLCA, FastSupplyArraysMixin):
         """Solve ``A^T Y = (c^T B)^T`` for all impact category combinations at once.
 
         Sets ``self.product_scores`` and returns scores with dimensions ``[LCIA, demands]``."""
-        transposed = self.technosphere_matrix.T
         rhs = np.ascontiguousarray(lcia_array.T)
-        product_scores = self.solve_adjoint(rhs)
-
-        if self.residual_tolerance is not None:
-            residuals = relative_residual(transposed, product_scores, rhs)
-            # Negated so that NaN residuals, e.g. from a singular matrix, also fail
-            if not np.all(residuals <= self.residual_tolerance):
-                worst = int(np.where(np.isfinite(residuals), residuals, np.inf).argmax())
-                raise InaccurateSolution(
-                    f"Adjoint solve for {list(self.precalculated)[worst]} has a relative residual "
-                    f"of {residuals[worst]:.3e}, above the tolerance of "
-                    f"{self.residual_tolerance:.1e}. The technosphere matrix could be singular "
-                    "or badly conditioned."
+        with self._adjoint_solver() as solve:
+            product_scores = solve(rhs)
+            if self.adjoint_max_error is not None:
+                errors = estimate_forward_error(
+                    self.technosphere_matrix.T, product_scores, rhs, solve
                 )
+                # Negated so that NaN errors, e.g. from a singular matrix, also fail
+                if not np.all(errors <= self.adjoint_max_error):
+                    worst = int(np.where(np.isfinite(errors), errors, np.inf).argmax())
+                    raise InaccurateSolution(
+                        f"Adjoint solve for {list(self.precalculated)[worst]} has an estimated "
+                        f"relative forward error of {errors[worst]:.3e}, above "
+                        f"`adjoint_max_error` of {self.adjoint_max_error:.1e}. The technosphere "
+                        "matrix could be singular or badly conditioned."
+                    )
 
         # Use the integer ids even if `dicts.product` was remapped; `(database, code)` tuples
         # can't be used as coordinates
@@ -316,46 +473,65 @@ class FastScoresOnlyMultiLCA(MultiLCA, FastSupplyArraysMixin):
 
         Uses its own PARDISO solver instance rather than the global one used by ``spsolve``, so
         the factorization of the transposed matrix doesn't replace the factorization of the
-        technosphere matrix itself."""
-        transposed = self.technosphere_matrix.T
+        technosphere matrix itself.
+
+        The solution isn't checked; ``calculate`` checks it with ``adjoint_max_error``."""
         rhs = as_columns(rhs)
-        if rhs.shape[0] != transposed.shape[0]:
+        if rhs.shape[0] != self.technosphere_matrix.shape[1]:
             raise ValueError(
                 f"`rhs` has {rhs.shape[0]} rows, but the technosphere matrix has "
-                f"{transposed.shape[0]} activities"
+                f"{self.technosphere_matrix.shape[1]} activities"
             )
+        with self._adjoint_solver() as solve:
+            return solve(rhs)
 
-        if rhs.shape[1] == 0:
-            return np.zeros((transposed.shape[1], 0))
+    @contextmanager
+    def _adjoint_solver(self) -> Iterator[Callable[[np.ndarray], np.ndarray]]:
+        """Yield a function which solves ``A^T Y = rhs`` for a 2-d ``rhs``.
 
-        if PYPARDISO:
-            matrix = transposed.tocsr()
-            solver = PyPardisoSolver()
-            try:
+        ``A^T`` is factorized on the first call with at least one column, and the
+        factorization is reused by later calls, e.g. to estimate the forward error, and
+        released on exit."""
+        n_products = self.technosphere_matrix.shape[0]
+        state = {}
+
+        def factorize() -> Callable[[np.ndarray], np.ndarray]:
+            solver_name = self._fast_direct_solver()
+            if solver_name == "pardiso":
+                matrix = self.technosphere_matrix.T.tocsr()
+                state["solver"] = solver = PyPardisoSolver()
                 # `solve` on its own does the analysis and factorization phases each time
                 solver.factorize(matrix)
-                solution = solver.solve(matrix, rhs)
-            finally:
+                return lambda rhs: solver.solve(matrix, rhs)
+
+            # This system is `A^T y = rhs`; with `transpose=True`, UMFPACK and SuperLU
+            # factorize `A^T`, the fast orientation, and solve with it directly, and KLU
+            # factorizes `A^T` (see `bw2calc.utils.lu_solver`). Always refined, whatever
+            # `calculation_config.iterative_refinement` says. The matrix doesn't change while
+            # the factorization is in use, so UMFPACK doesn't need a copy.
+            column_solve = lu_solver(
+                self.technosphere_matrix, copy=False, solver=solver_name, transpose=True
+            )
+            return lambda rhs: np.column_stack([column_solve(column) for column in rhs.T])
+
+        def solve(rhs: np.ndarray) -> np.ndarray:
+            if rhs.shape[1] == 0:
+                return np.zeros((n_products, 0))
+            if "solve" not in state:
+                state["solve"] = factorize()
+            # pypardiso squeezes its result, which drops dimensions for a single column or
+            # product
+            return np.asarray(state["solve"](rhs)).reshape(n_products, rhs.shape[1])
+
+        try:
+            yield solve
+        finally:
+            if "solver" in state:
                 try:
-                    solver.free_memory(everything=True)
+                    state["solver"].free_memory(everything=True)
                 except PyPardisoError:
                     # Nothing to release if factorization failed; don't hide the original error
                     pass
-        elif UMFPACK:
-            # This system is `A^T y = rhs`, so factorizing `A^T` here is already the fast
-            # orientation; `lu_solver(transposed)` would factorize `A`, which has much more
-            # fill-in (see `bw2calc.utils.lu_solver`). `transposed` is CSC, a view on the
-            # CSR technosphere matrix, so `tocsc()` doesn't convert anything; UMFPACK needs
-            # CSC, see https://github.com/brightway-lca/brightway2-calc/issues/132.
-            solve = factorized(transposed.tocsc())
-            solution = np.column_stack([solve(column) for column in rhs.T])
-        else:
-            raise ValueError(
-                "`FastScoresOnlyMultiLCA` only supported with PARDISO and UMFPACK solvers"
-            )
-
-        # pypardiso squeezes its result, which drops dimensions for a single column or product
-        return np.asarray(solution).reshape(transposed.shape[1], rhs.shape[1])
 
     def _get_scores(self) -> xarray.DataArray:
         if not hasattr(self, "_scores"):

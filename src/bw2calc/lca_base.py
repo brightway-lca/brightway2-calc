@@ -7,11 +7,18 @@ from typing import Optional, Tuple
 
 import matrix_utils as mu
 import numpy as np
+from scipy.sparse import issparse
+from scipy.sparse.linalg import spsolve as scipy_spsolve
 
 from bw2calc import PYPARDISO, spsolve
 from bw2calc.calculation_config import CalculationConfig
 from bw2calc.errors import EmptyBiosphere, NonsquareTechnosphere
-from bw2calc.utils import lu_solver, no_pardiso_refinement
+from bw2calc.utils import (
+    lu_solver,
+    no_pardiso_refinement,
+    resolve_direct_solver,
+    snap_cancelled_entries,
+)
 
 if PYPARDISO:
     from pypardiso.pardiso_wrapper import PyPardisoError, PyPardisoSolver
@@ -32,17 +39,24 @@ PLURAL_ATTRIBUTES = {
 
 
 def _release_pardiso_solver(solver) -> None:
-    """Release all of MKL's memory held by ``solver``, logging rather than raising errors."""
+    """Release all of MKL's memory held by ``solver``; called when its LCA object goes away."""
     try:
         solver.free_memory(everything=True)
     except Exception as exc:
-        # Runs during garbage collection or interpreter shutdown, where there is nobody to raise
-        # to, or in a `finally` block, where raising would hide the original error
+        # Runs during garbage collection or interpreter shutdown, so there is nobody to raise to
         logger.debug(
             "Could not release pypardiso solver memory: %s",
             exc,
             extra={"error": str(exc)},
         )
+
+
+def _solve_columns(solve, rhs: np.ndarray) -> np.ndarray:
+    """Apply ``solve``, which takes a 1-d right-hand side, to each column of the 2-d ``rhs``."""
+    result = np.empty(rhs.shape, dtype=np.float64)
+    for index in range(rhs.shape[1]):
+        result[:, index] = solve(np.ascontiguousarray(rhs[:, index], dtype=np.float64))
+    return result
 
 
 class LCABase(Iterator):
@@ -72,21 +86,47 @@ class LCABase(Iterator):
         state.pop("_used_pypardiso", None)
         return state
 
+    def _direct_solver(self, pardiso: Optional[bool] = None) -> str:
+        """The direct solver chosen by ``calculation_config.direct_solver``: ``"pardiso"``,
+        ``"umfpack"``, ``"klu"``, or ``"superlu"``. ``pardiso`` says whether pypardiso is
+        installed; ``None`` uses ``PYPARDISO``."""
+        # "auto" for objects without a config, or with one unpickled from bw2calc 4.0.0
+        choice = getattr(getattr(self, "calculation_config", None), "direct_solver", "auto")
+        return resolve_direct_solver(choice, pardiso=PYPARDISO if pardiso is None else pardiso)
+
     def _spsolve(self, matrix, rhs, refine: bool = True):
-        """Solve ``matrix @ x = rhs`` with this object's own solver.
+        """Solve ``matrix @ x = rhs`` with the direct solver chosen by
+        ``calculation_config.direct_solver``, and this object's own PARDISO solver.
 
         All direct solves in an LCA class should go through here rather than calling the
         module-level ``spsolve``, so that pypardiso state isn't shared between objects, and
         so that ``_delete_solver_state`` knows whether there is anything to release.
         ``refine=False`` skips PARDISO's iterative refinement; see
         ``bw2calc.utils.no_pardiso_refinement``."""
-        if not PYPARDISO:
-            return spsolve(matrix, rhs)
-        solver = self._pardiso_solver
-        if solver is None:
-            solver = self._pardiso_solver = PyPardisoSolver()
-            weakref.finalize(self, _release_pardiso_solver, solver)
-        self._used_pypardiso = True
+        solver = self._direct_solver()
+        if solver == "pardiso":
+            return self._pardiso_spsolve(matrix, rhs, refine)
+        if solver == "klu":
+            return lu_solver(matrix, solver="klu")(rhs)
+        if solver == "umfpack" and not issparse(rhs) and np.ndim(rhs) == 2 and rhs.shape[1] > 1:
+            # scipy's `spsolve` only calls UMFPACK when `rhs` is a vector, and silently uses
+            # SuperLU for a matrix, which is much slower. Factorize once and solve each column
+            # instead. Refined, like scipy's UMFPACK solves. No copy is needed, as `matrix`
+            # doesn't change during this call, and the factorization is discarded afterwards.
+            # See https://github.com/brightway-lca/brightway2-calc/issues/211
+            if rhs.shape[0] != matrix.shape[0]:
+                # As scipy's `spsolve`, and before the factorization, not after it
+                raise ValueError(
+                    f"matrix - rhs dimension mismatch ({matrix.shape} - {rhs.shape[0]})"
+                )
+            return _solve_columns(lu_solver(matrix, copy=False, solver="umfpack"), rhs)
+        # Not `bw2calc.spsolve`, which is pypardiso's if it is installed. Like `lu_solver`,
+        # this factorizes the transpose of a CSR matrix.
+        return scipy_spsolve(matrix, rhs, use_umfpack=solver == "umfpack")
+
+    def _pardiso_spsolve(self, matrix, rhs, refine: bool):
+        """``_spsolve`` with this object's own PARDISO solver."""
+        solver = self._own_pardiso_solver()
         if refine:
             return spsolve(matrix, rhs, solver=solver)
         # CSR as in `spsolve`, so that it reuses this factorization. Factorizing first fills
@@ -103,6 +143,16 @@ class LCABase(Iterator):
         finally:
             # Other solves with this solver keep their settings, including any set by the user
             solver.iparm[[0, 7]] = previous
+
+    def _own_pardiso_solver(self):
+        """Return this object's own pypardiso solver, creating it if needed, and mark it as
+        holding a factorization for ``_delete_solver_state`` to release. Only call this when
+        ``PYPARDISO`` is true."""
+        if self._pardiso_solver is None:
+            self._pardiso_solver = PyPardisoSolver()
+            weakref.finalize(self, _release_pardiso_solver, self._pardiso_solver)
+        self._used_pypardiso = True
+        return self._pardiso_solver
 
     def _has(self, name: str) -> bool:
         """Check for an ``LCA`` attribute or its ``MultiLCA`` equivalent."""
@@ -177,6 +227,7 @@ class LCABase(Iterator):
         )
         self.dicts.product = partial(self.technosphere_mm.row_mapper.to_dict)
         self.dicts.activity = partial(self.technosphere_mm.col_mapper.to_dict)
+        self.snap_cancelled_technosphere_entries()
         self.technosphere_matrix = self.technosphere_mm.matrix
 
         # Avoid this conversion each time we do a calculation in the future
@@ -215,6 +266,34 @@ class LCABase(Iterator):
                 "be calculated, `lcia` will raise an error"
             )
 
+    def snap_cancelled_technosphere_entries(self) -> None:
+        """Set technosphere entries which cancel to round-off residue to exactly zero.
+
+        Uses ``calculation_config.cancellation_tolerance``; see
+        ``bw2calc.utils.snap_cancelled_entries``. Changes the matrix of ``technosphere_mm`` in
+        place, and sets ``cancelled_products`` to the ids of the products (rows) of the entries
+        set to zero, sorted. Called by ``load_lci_data`` and after each Monte Carlo
+        iteration, before ``after_matrix_iteration``."""
+        self.cancelled_products = []
+        mapped_matrix = getattr(self, "technosphere_mm", None)
+        tolerance = self.calculation_config.cancellation_tolerance
+        if mapped_matrix is None or tolerance is None:
+            return
+        cache = getattr(self, "_cancellation_positions", None)
+        if cache is None or cache[0] is not mapped_matrix:
+            cache = (mapped_matrix, None)
+        rows, cols, positions = snap_cancelled_entries(mapped_matrix, tolerance, cache[1])
+        self._cancellation_positions = (mapped_matrix, positions)
+        if not len(rows):
+            return
+        reverse = mapped_matrix.row_mapper.reverse_dict()
+        self.cancelled_products = sorted({reverse[row] for row in rows.tolist()})
+        logger.info(
+            "Set %s technosphere entries which cancel to round-off residue to zero",
+            len(rows),
+            extra={"cancelled_products": self.cancelled_products},
+        )
+
     def remap_inventory_dicts(self) -> None:
         """Remap ``self.dicts.activity|product|biosphere`` and ``self.demand``
         from database integer IDs to keys (``(database name, code)``).
@@ -239,10 +318,12 @@ class LCABase(Iterator):
         matrices. Does not solve the linear system :math:`Ax=B`.
 
         Doesn't return anything, but creates ``self.solver``, which solves
-        :math:`Ax=b`. It factorizes :math:`A^T=LU`, which is much faster than
-        :math:`A=LU` for technosphere matrices; see ``bw2calc.utils.lu_solver``.
-        With UMFPACK, ``calculation_config.iterative_refinement`` sets whether
-        ``self.solver`` refines its solutions.
+        :math:`Ax=b`. With UMFPACK and SuperLU, it factorizes :math:`A^T=LU`, which is much
+        faster than :math:`A=LU` for technosphere matrices; see ``bw2calc.utils.lu_solver``.
+        Uses ``calculation_config.direct_solver``; with UMFPACK,
+        ``calculation_config.iterative_refinement`` sets whether ``self.solver`` refines its
+        solutions. A no-op with PARDISO, which keeps its factorization in the object's own
+        solver.
 
         .. warning:: Incorrect results could occur if a technosphere matrix was
         factorized, and then a new technosphere matrix was constructed, as
@@ -251,11 +332,14 @@ class LCABase(Iterator):
         these types of advanced calculations.
 
         """
-        if PYPARDISO:
+        solver = self._direct_solver()
+        if solver == "pardiso":
             warnings.warn("PARDISO installed; this is a no-op")
         else:
             self.solver = lu_solver(
-                self.technosphere_matrix, refine=self.calculation_config.iterative_refinement
+                self.technosphere_matrix,
+                refine=self.calculation_config.iterative_refinement,
+                solver=solver,
             )
 
     def solve_linear_system(self, demand: Optional[np.ndarray] = None) -> None:
@@ -317,7 +401,7 @@ class LCABase(Iterator):
         else:
             self.build_demand_array()
         if factorize:
-            if PYPARDISO:
+            if self._direct_solver() == "pardiso":
                 # PARDISO keeps its factorization anyway
                 self._pardiso_refine = self.calculation_config.iterative_refinement
             else:
@@ -388,7 +472,7 @@ class LCABase(Iterator):
         for a discussion on why we use this approach."""  # noqa: E501
         assert hasattr(self, "technosphere_matrix"), "Must load lci data first"
 
-        if not PYPARDISO:
+        if self._direct_solver() != "pardiso":
             warnings.warn(
                 "Performance is much better with pypardiso (not available on MacOS ARM machines)"
             )

@@ -12,7 +12,7 @@ from bw_processing.proxies import Proxy
 from fsspec.implementations.zip import ZipFileSystem
 
 from bw2calc import LCA, MultiLCA
-from bw2calc.errors import UnknownIndicesArray
+from bw2calc.errors import SharedIndicesArray, UnknownIndicesArray
 from bw2calc.method_config import MethodConfig
 from bw2calc.utils import GlobalIndexFilter, global_index_filter
 
@@ -212,6 +212,69 @@ def test_filter_registering_twice():
     fltr.register(first.filter_by_attribute("matrix", "characterization_matrix"))
     assert len(fltr.arrays) == len(fltr.by_array) == 1
     assert fltr(indices_of(first, "first")).tolist() == [True, False]
+
+
+def shared_methods(first_index, second_index, identifiers=False):
+    """Two packages whose characterization groups share one indices array object."""
+    shared = np.array([(201, 7), (201, 3)], dtype=bwp.INDICES_DTYPE)
+    packages = []
+    for name, global_index, data in (
+        ("first", first_index, [10.0, 5.0]),
+        ("second", second_index, [0.0, 0.0]),
+    ):
+        dp = bwp.create_datapackage(name=name)
+        dp.add_persistent_vector(
+            matrix="characterization_matrix",
+            data_array=np.array(data),
+            name=name,
+            indices_array=shared,
+            global_index=global_index,
+            **({"identifier": [name]} if identifiers else {}),
+        )
+        packages.append(dp)
+    assert indices_of(packages[0], "first") is indices_of(packages[1], "second")
+    return packages
+
+
+@pytest.mark.parametrize("indices", [(7, 3), (7, None), (None, 7), (0, None)])
+def test_filter_shared_array_with_different_global_indices_raises(indices):
+    with pytest.raises(SharedIndicesArray, match="`second.indices` of `characterization_matrix`"):
+        global_index_filter(shared_methods(*indices))
+
+
+@pytest.mark.parametrize("index", [7, None])
+def test_filter_shared_array_with_same_global_index(index):
+    first, second = shared_methods(index, index)
+    fltr = global_index_filter([first, second])
+    assert len(fltr.arrays) == len(fltr.by_array) == 1
+    expected = [True, False] if index == 7 else [True, True]
+    assert fltr(indices_of(second, "second")).tolist() == expected
+
+
+def test_lca_shared_array_with_different_global_indices_raises():
+    # https://github.com/brightway-lca/brightway2-calc/issues/199: the value of the second
+    # package was used for both groups, without error
+    lca = LCA({1: 1}, data_objs=[inventory(), *shared_methods(7, 3)])
+    lca.lci()
+    with pytest.raises(SharedIndicesArray):
+        lca.lcia()
+
+
+def test_lca_shared_array_copied():
+    first, _ = shared_methods(7, 3)
+    second = method([(202, 7, 1000), (202, 3, 100)], 3, "second")
+    assert score(first, second) == 10 + 2 * 100
+
+
+def test_multi_lca_shared_array_with_different_global_indices_raises():
+    mlca = MultiLCA(
+        demands={"fu": {1: 1}},
+        method_config=MethodConfig(impact_categories=[("first",), ("second",)]),
+        data_objs=[inventory(), *shared_methods(7, 3, identifiers=True)],
+    )
+    mlca.lci()
+    with pytest.raises(SharedIndicesArray):
+        mlca.lcia()
 
 
 ##################

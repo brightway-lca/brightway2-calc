@@ -69,6 +69,14 @@ class UnknownIndicesArray(BW2CalcError):
     pass
 
 
+class SharedIndicesArray(BW2CalcError):
+    """Resource groups with different ``global_index`` values share one indices array object.
+    ``GlobalIndexFilter`` finds a group by its indices array, so it can't filter these groups
+    with their own values. Raised instead of filtering one of them with the other's value."""
+
+    pass
+
+
 class MultipleValues(BW2CalcError):
     """Multiple values are present, but only one value is expected"""
 
@@ -117,5 +125,11 @@ class InaccurateSolution(BW2CalcError):
 class InvalidReferenceFlags(BW2CalcError):
     """The reference exchange flags don't pair each activity column with its own product
     row, i.e. they don't give a full permutation of the technosphere matrix rows"""
+
+    pass
+
+
+class SolverNotAvailable(BW2CalcError, ImportError):
+    """The direct solver chosen with ``CalculationConfig.direct_solver`` isn't installed"""
 
     pass

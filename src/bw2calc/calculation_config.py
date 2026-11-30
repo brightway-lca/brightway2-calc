@@ -1,15 +1,9 @@
-import inspect
 import os
 import sys
 import warnings
-from typing import Optional, Union
+from typing import Annotated, Literal, Optional, Union
 
-import matrix_utils as mu
-from pydantic import BaseModel, ConfigDict
-
-# ``derive_group_seeds`` was added in matrix_utils 0.10:
-# https://github.com/brightway-lca/matrix_utils/pull/52
-MU_DERIVE_GROUP_SEEDS = "derive_group_seeds" in inspect.signature(mu.MappedMatrix).parameters
+from pydantic import BaseModel, ConfigDict, Field
 
 # ``MatrixConfig`` fields for which an explicit ``None`` overrides the global value
 NULLABLE = {"seed", "derive_group_seeds"}
@@ -52,13 +46,24 @@ class CalculationConfig(BaseModel):
         RNG seed, derived deterministically from the base seed, the matrix label and the group
         label, so groups don't draw correlated samples. If ``False``, every resource group uses
         the base seed directly, as in matrix_utils < 0.10. ``None`` (the default) uses the
-        matrix_utils default. Setting it requires matrix_utils >= 0.10. See
-        https://github.com/brightway-lca/brightway2-calc/issues/189.
+        matrix_utils default. See https://github.com/brightway-lca/brightway2-calc/issues/189.
     matrices : dict[str, MatrixConfig]
         Settings for individual matrices, keyed by matrix label (``technosphere_matrix``,
         ``biosphere_matrix``, ``characterization_matrix``, ``normalization_matrix``, or
         ``weighting_matrix``). These override the global settings for that matrix. Replaces
         ``selective_use``.
+    direct_solver : "auto", "pardiso", "umfpack", "klu", or "superlu"
+        The sparse direct solver for the technosphere matrix. ``"auto"``, the default, uses
+        the first one which is installed of PARDISO (pypardiso), UMFPACK (scikit-umfpack),
+        KLU (pyklu, ``pip install bw2calc[solvers]``), and SuperLU (in scipy, always
+        installed). Choosing one which isn't installed raises ``SolverNotAvailable`` at the
+        first solve. Applies to every direct solve: ``lci``, ``lci(factorize=True)``,
+        ``MultiLCA``, ``invert_technosphere_matrix``, ``FastSupplyArraysMixin``,
+        ``FastScoresOnlyMultiLCA`` in both directions, and the reference and fallback solves
+        of ``IterativeLCA``. ``FastSupplyArraysMixin`` and the direct solves of
+        ``FastScoresOnlyMultiLCA`` refuse to run with SuperLU chosen by ``"auto"``, as it
+        is much slower, but run with ``"superlu"`` given explicitly. See
+        https://github.com/brightway-lca/brightway2-calc/issues/184.
     iterative_refinement : bool
         Let UMFPACK or PARDISO refine each solution of a factorized technosphere matrix.
         Default ``True``. ``False`` skips the refinement, which makes each solve about 3x faster
@@ -71,7 +76,23 @@ class CalculationConfig(BaseModel):
         are always refined. With PARDISO the setting holds until the next Monte Carlo
         iteration resets the solver, also for solves on a changed technosphere matrix. MKL
         before 2025.1 still lets PARDISO refine when pivots were perturbed, and MKL 2024 and
-        older refine only then by default, so there it changes nothing. No effect with SuperLU.
+        older refine only then by default, so there it changes nothing. No effect with KLU or
+        SuperLU.
+    cancellation_tolerance : "round-off", float, or None
+        Technosphere entries which cancel to round-off residue are set to exactly zero, so that
+        exchanges which are meant to cancel (e.g. 1.0 - 0.7 - 0.2 - 0.1) don't leave a residue
+        like 1e-17, which solvers don't see as singular. An entry is compared to its *gross*,
+        the summed magnitudes of the values that built it. With ``"round-off"``, the default, it
+        is set to zero if its net value is at most ``(n - 1) * eps * gross``, where ``n`` is the
+        number of values and ``eps`` the float64 machine epsilon: only what the round-off error
+        of the sum can explain. With a float, it is set to zero if its net value is at most that
+        fraction of its gross; this also catches values which don't cancel exactly because of
+        errors made before they were stored, but e.g. ``1e-12`` drops real values with fewer
+        than about four significant digits left. A float must be less than 1, as the net value
+        of an entry built from a single value is its gross. ``None`` turns it off. Applied when
+        the matrix is built and after each Monte Carlo iteration; the entries stay stored. The
+        products of the entries set to zero are in the LCA object's ``cancelled_products``. See
+        https://github.com/brightway-lca/brightway2-calc/issues/201.
 
     Example
     -------
@@ -93,7 +114,11 @@ class CalculationConfig(BaseModel):
     seed: Optional[int] = None
     derive_group_seeds: Optional[bool] = None
     matrices: dict[str, MatrixConfig] = {}
+    direct_solver: Literal["auto", "pardiso", "umfpack", "klu", "superlu"] = "auto"
     iterative_refinement: bool = True
+    cancellation_tolerance: Union[
+        Literal["round-off"], Annotated[float, Field(ge=0, lt=1, allow_inf_nan=False)], None
+    ] = "round-off"
 
     def _matrix(self, matrix_label: str) -> MatrixConfig:
         matrix = self.matrices.get(matrix_label)
@@ -128,10 +153,6 @@ class CalculationConfig(BaseModel):
         }
         derive_group_seeds = self._get(matrix_label, "derive_group_seeds")
         if derive_group_seeds is not None:
-            if not MU_DERIVE_GROUP_SEEDS:
-                raise ValueError(
-                    "`derive_group_seeds` requires matrix_utils >= 0.10; found " f"{mu.__version__}"
-                )
             kwargs["derive_group_seeds"] = derive_group_seeds
         return kwargs
 
