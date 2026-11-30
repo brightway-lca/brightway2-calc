@@ -289,9 +289,10 @@ class IterativeSolverMixin:
         reference, and solve ``demand`` with it."""
         start = time.perf_counter()
         matrix = self.technosphere_matrix.tocsr(copy=True)
+        solver_name = self._direct_solver(pardiso=PYPARDISO)
         solver = None
         try:
-            if PYPARDISO:
+            if solver_name == "pardiso":
                 # Use a separate solver instead of the object's own one, which direct
                 # solves use and `LCA.__next__` resets, so the reference factorization
                 # survives direct solves, and the time measured is always a real
@@ -303,12 +304,12 @@ class IterativeSolverMixin:
                     return solver.solve(matrix, b)
 
             else:
-                # Factorizes `A^T`, which is much faster than `A`; see `lu_solver`.
-                # `matrix` is this object's own copy, which nothing changes, so UMFPACK
-                # doesn't need another one. Always refined, whatever
+                # With UMFPACK and SuperLU, factorizes `A^T`, which is much faster than
+                # `A`; see `lu_solver`. `matrix` is this object's own copy, which nothing
+                # changes, so UMFPACK doesn't need another one. Always refined, whatever
                 # `calculation_config.iterative_refinement` says: `estimate_error` trusts
                 # this solve as its reference.
-                solve = lu_solver(matrix, copy=False)
+                solve = lu_solver(matrix, copy=False, solver=solver_name)
 
             def reference_solve(b):
                 return np.asarray(solve(b)).reshape(np.shape(b))
@@ -381,13 +382,14 @@ class IterativeSolverMixin:
         batch = self._direct_batch
         if batch is None:
             return self._spsolve(self.technosphere_matrix, demand)
-        if PYPARDISO:
+        solver = self._direct_solver(pardiso=PYPARDISO)
+        if solver == "pardiso":
             # pypardiso keeps the factorization in the object's own solver, and reuses it
             # for the same matrix; `_shared_direct_factorization` releases it.
             batch["used"] = True
             return self._spsolve(self.technosphere_matrix, demand)
         if "solve" not in batch:
-            batch["solve"] = lu_solver(self.technosphere_matrix)
+            batch["solve"] = lu_solver(self.technosphere_matrix, solver=solver)
         return batch["solve"](demand)
 
     @contextmanager

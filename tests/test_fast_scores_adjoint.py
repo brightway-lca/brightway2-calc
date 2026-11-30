@@ -247,7 +247,7 @@ def test_solve_adjoint_no_solver(basic_test_data, no_solvers_available):
         direction="adjoint",
     )
     lca.technosphere_matrix = sparse.identity(3, format="csr")
-    with pytest.raises(ValueError, match="only supported with PARDISO and UMFPACK"):
+    with pytest.raises(ValueError, match="only supported with PARDISO, UMFPACK, and KLU"):
         lca.solve_adjoint(np.ones((3, 2)))
 
 

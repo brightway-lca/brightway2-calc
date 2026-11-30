@@ -66,8 +66,9 @@ class TestCalculateSupplyArraysNoSolver:
         with (
             patch("bw2calc.fast_supply_arrays.PYPARDISO", False),
             patch("bw2calc.fast_supply_arrays.UMFPACK", False),
+            patch("bw2calc.utils.KLU", False),
         ):
-            with pytest.raises(ValueError, match="only supported with PARDISO and UMFPACK solvers"):
+            with pytest.raises(ValueError, match="only supported with PARDISO, UMFPACK, and KLU"):
                 basic_lca.calculate_supply_arrays(demand_arrays)
 
 

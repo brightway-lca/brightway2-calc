@@ -7,11 +7,13 @@ from typing import Optional, Tuple
 
 import matrix_utils as mu
 import numpy as np
+from scipy.sparse import issparse
+from scipy.sparse.linalg import spsolve as scipy_spsolve
 
 from bw2calc import PYPARDISO, spsolve
 from bw2calc.calculation_config import CalculationConfig
 from bw2calc.errors import EmptyBiosphere, NonsquareTechnosphere
-from bw2calc.utils import lu_solver, snap_cancelled_entries
+from bw2calc.utils import lu_solver, resolve_direct_solver, snap_cancelled_entries
 
 if PYPARDISO:
     from pypardiso.pardiso_wrapper import PyPardisoError, PyPardisoSolver
@@ -19,6 +21,12 @@ else:
     PyPardisoError, PyPardisoSolver = None, None
 
 logger = logging.getLogger("bw2calc")
+
+UMFPACK_MATRIX_RHS_WARNING = (
+    "`direct_solver` is 'umfpack', but this solve has more than one right-hand side, and "
+    "`scipy.sparse.linalg.spsolve` solves these with SuperLU, which is much slower. See "
+    "https://github.com/brightway-lca/brightway2-calc/issues/211"
+)
 
 # ``LCA`` attribute name -> the ``MultiLCA`` attribute holding the same data
 PLURAL_ATTRIBUTES = {
@@ -67,15 +75,32 @@ class LCABase(Iterator):
         state.pop("_used_pypardiso", None)
         return state
 
+    def _direct_solver(self, pardiso: Optional[bool] = None) -> str:
+        """The direct solver chosen by ``calculation_config.direct_solver``: ``"pardiso"``,
+        ``"umfpack"``, ``"klu"``, or ``"superlu"``. ``pardiso`` says whether pypardiso is
+        installed; ``None`` uses ``PYPARDISO``."""
+        # "auto" for objects without a config, or with one unpickled from bw2calc 4.0.0
+        choice = getattr(getattr(self, "calculation_config", None), "direct_solver", "auto")
+        return resolve_direct_solver(choice, pardiso=PYPARDISO if pardiso is None else pardiso)
+
     def _spsolve(self, matrix, rhs):
-        """Solve ``matrix @ x = rhs`` with this object's own solver.
+        """Solve ``matrix @ x = rhs`` with the direct solver chosen by
+        ``calculation_config.direct_solver``, and this object's own PARDISO solver.
 
         All direct solves in an LCA class should go through here rather than calling the
         module-level ``spsolve``, so that pypardiso state isn't shared between objects, and
         so that ``_delete_solver_state`` knows whether there is anything to release."""
-        if not PYPARDISO:
-            return spsolve(matrix, rhs)
-        return spsolve(matrix, rhs, solver=self._own_pardiso_solver())
+        solver = self._direct_solver()
+        if solver == "pardiso":
+            return spsolve(matrix, rhs, solver=self._own_pardiso_solver())
+        if solver == "klu":
+            return lu_solver(matrix, solver="klu")(rhs)
+        if solver == "umfpack" and not issparse(rhs) and np.ndim(rhs) > 1:
+            # scipy's `spsolve` only calls UMFPACK when `rhs` is a vector
+            warnings.warn(UMFPACK_MATRIX_RHS_WARNING, stacklevel=2)
+        # Not `bw2calc.spsolve`, which is pypardiso's if it is installed. Like `lu_solver`,
+        # this factorizes the transpose of a CSR matrix.
+        return scipy_spsolve(matrix, rhs, use_umfpack=solver == "umfpack")
 
     def _own_pardiso_solver(self):
         """Return this object's own pypardiso solver, creating it if needed, and mark it as
@@ -251,10 +276,12 @@ class LCABase(Iterator):
         matrices. Does not solve the linear system :math:`Ax=B`.
 
         Doesn't return anything, but creates ``self.solver``, which solves
-        :math:`Ax=b`. It factorizes :math:`A^T=LU`, which is much faster than
-        :math:`A=LU` for technosphere matrices; see ``bw2calc.utils.lu_solver``.
-        With UMFPACK, ``calculation_config.iterative_refinement`` sets whether
-        ``self.solver`` refines its solutions.
+        :math:`Ax=b`. With UMFPACK and SuperLU, it factorizes :math:`A^T=LU`, which is much
+        faster than :math:`A=LU` for technosphere matrices; see ``bw2calc.utils.lu_solver``.
+        Uses ``calculation_config.direct_solver``; with UMFPACK,
+        ``calculation_config.iterative_refinement`` sets whether ``self.solver`` refines its
+        solutions. A no-op with PARDISO, which keeps its factorization in the object's own
+        solver.
 
         .. warning:: Incorrect results could occur if a technosphere matrix was
         factorized, and then a new technosphere matrix was constructed, as
@@ -263,11 +290,14 @@ class LCABase(Iterator):
         these types of advanced calculations.
 
         """
-        if PYPARDISO:
+        solver = self._direct_solver()
+        if solver == "pardiso":
             warnings.warn("PARDISO installed; this is a no-op")
         else:
             self.solver = lu_solver(
-                self.technosphere_matrix, refine=self.calculation_config.iterative_refinement
+                self.technosphere_matrix,
+                refine=self.calculation_config.iterative_refinement,
+                solver=solver,
             )
 
     def solve_linear_system(self, demand: Optional[np.ndarray] = None) -> None:
@@ -328,7 +358,7 @@ class LCABase(Iterator):
             self.demand = demand
         else:
             self.build_demand_array()
-        if factorize and not PYPARDISO:
+        if factorize and self._direct_solver() != "pardiso":
             self.decompose_technosphere()
         self.lci_calculation()
 
@@ -396,7 +426,7 @@ class LCABase(Iterator):
         for a discussion on why we use this approach."""  # noqa: E501
         assert hasattr(self, "technosphere_matrix"), "Must load lci data first"
 
-        if not PYPARDISO:
+        if self._direct_solver() != "pardiso":
             warnings.warn(
                 "Performance is much better with pypardiso (not available on MacOS ARM machines)"
             )

@@ -127,3 +127,9 @@ class InvalidReferenceFlags(BW2CalcError):
     row, i.e. they don't give a full permutation of the technosphere matrix rows"""
 
     pass
+
+
+class SolverNotAvailable(BW2CalcError, ImportError):
+    """The direct solver chosen with ``CalculationConfig.direct_solver`` isn't installed"""
+
+    pass

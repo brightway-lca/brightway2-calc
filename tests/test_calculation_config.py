@@ -408,9 +408,13 @@ def test_deprecation_warning_points_at_caller_for_subclasses():
 # Iterative refinement
 
 
+# SuperLU is always installed, and `FastSupplyArraysMixin` uses it when it is chosen explicitly
+SUPERLU = {"direct_solver": "superlu"}
+
+
 @pytest.fixture
 def lu_solver_calls(monkeypatch):
-    """Solve with `lu_solver`, not PARDISO, and collect the keyword arguments it gets."""
+    """Collect the keyword arguments `lu_solver` gets."""
     calls = []
 
     def recording(matrix, **kwargs):
@@ -418,9 +422,7 @@ def lu_solver_calls(monkeypatch):
         return lu_solver(matrix, **kwargs)
 
     for module in (lca_base, fast_supply_arrays, iterative_lca):
-        monkeypatch.setattr(module, "PYPARDISO", False)
         monkeypatch.setattr(module, "lu_solver", recording)
-    monkeypatch.setattr(fast_supply_arrays, "UMFPACK", True)
     return calls
 
 
@@ -430,11 +432,13 @@ def test_iterative_refinement_default():
         MatrixConfig(iterative_refinement=False)
 
 
-@pytest.mark.parametrize("config, refine", [(None, True), ({"iterative_refinement": False}, False)])
+@pytest.mark.parametrize(
+    "config, refine", [(SUPERLU, True), ({**SUPERLU, "iterative_refinement": False}, False)]
+)
 def test_iterative_refinement_factorized_lci(lu_solver_calls, config, refine):
     lca = LCA({1: 1}, data_objs=[lognormal_datapackage()], calculation_config=config)
     lca.lci(factorize=True)
-    assert lu_solver_calls == [{"refine": refine}]
+    assert lu_solver_calls == [{"refine": refine, "solver": "superlu"}]
     expected = np.linalg.solve(lca.technosphere_matrix.toarray(), lca.demand_array)
     assert np.allclose(lca.supply_array, expected)
     lca.lci(demand={2: 1})
@@ -443,7 +447,9 @@ def test_iterative_refinement_factorized_lci(lu_solver_calls, config, refine):
     assert np.allclose(lca.supply_array, expected)
 
 
-@pytest.mark.parametrize("config, refine", [(None, True), ({"iterative_refinement": False}, False)])
+@pytest.mark.parametrize(
+    "config, refine", [(SUPERLU, True), ({**SUPERLU, "iterative_refinement": False}, False)]
+)
 def test_iterative_refinement_fast_supply_arrays(lu_solver_calls, config, refine):
     class FastLCA(LCA, FastSupplyArraysMixin):
         pass
@@ -452,7 +458,7 @@ def test_iterative_refinement_fast_supply_arrays(lu_solver_calls, config, refine
     lca.load_lci_data()
     lca.build_demand_array()
     result = lca.calculate_supply_arrays([lca.demand_array])
-    assert lu_solver_calls == [{"refine": refine}]
+    assert lu_solver_calls == [{"refine": refine, "solver": "superlu"}]
     expected = np.linalg.solve(lca.technosphere_matrix.toarray(), lca.demand_array)
     assert np.allclose(result[:, 0], expected)
 
@@ -462,8 +468,8 @@ def test_iterative_refinement_always_on_for_iterative_lca_reference(lu_solver_ca
     lca = IterativeLCA(
         {1: 1},
         data_objs=[lognormal_datapackage()],
-        calculation_config={"iterative_refinement": False},
+        calculation_config={**SUPERLU, "iterative_refinement": False},
     )
     lca.lci()
     assert lca.solver_stats["reference"] == 1
-    assert lu_solver_calls == [{"copy": False}]
+    assert lu_solver_calls == [{"copy": False, "solver": "superlu"}]

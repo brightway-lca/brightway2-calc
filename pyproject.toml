@@ -44,6 +44,12 @@ tracker = "https://github.com/brightway-lca/brightway2-calc/issues"
 partitioned = [
     "bw_graph_tools >=0.8",
 ]
+# Faster sparse direct solvers for `CalculationConfig.direct_solver`; pyklu (LGPL) has no
+# wheels for Linux on ARM. UMFPACK has no wheels on PyPI; install scikit-umfpack from
+# conda-forge.
+solvers = [
+    "pyklu >=0.2; platform_system != 'Linux' or platform_machine != 'aarch64'",
+]
 testing = [
     "bw2calc",
     "bw2data>=4.5",
