@@ -1,5 +1,9 @@
 # `bw2calc` Changelog
 
+## Unreleased
+
+* [#184](https://github.com/brightway-lca/brightway2-calc/issues/184): `CalculationConfig(iterative_refinement=False)` now also turns off PARDISO's iterative refinement (`iparm[7] = 0`), in the same places as UMFPACK's. With MKL before 2025.1, PARDISO still refines when pivots were perturbed, and MKL 2024 and older refine only then by default, so the setting changes nothing there
+
 ## 4.1.0 (2026-11-30)
 
 * [#192](https://github.com/brightway-lca/brightway2-calc/issues/192): An exception raised by `iter_solver` or `fallback_solver` of `IterativeLCA` and `FastScoresOnlyMultiLCA` is now a failure of that stage, and the next stage (in the end the direct solver) runs, as for a solver which doesn't converge; before, it stopped the calculation, and with it a Monte Carlo run. Some solvers signal failure this way, e.g. MINRES raises `ValueError: indefinite preconditioner`. A `TypeError` still propagates, as it usually means the solver has the wrong signature. The exception is logged as a debug message on the `bw2calc` logger, and when a stage is skipped after `max_consecutive_failures` failures of which the last was an exception, as a warning instead of an info message, as a solver which always raises is often a bug

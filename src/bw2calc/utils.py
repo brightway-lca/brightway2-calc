@@ -398,6 +398,19 @@ def lu_solver(
     return solve
 
 
+def no_pardiso_refinement(solver: Any) -> None:
+    """Turn off PARDISO's iterative refinement for later solves with ``solver``, a
+    ``pypardiso.PyPardisoSolver`` which has already factorized a matrix.
+
+    pypardiso leaves ``iparm`` at 0, so MKL uses its defaults, up to two refinement steps
+    among them, and writes them back into ``iparm`` on the first call. This keeps those
+    values (``iparm[0] = 1``) but sets the maximum number of steps, ``iparm[7]``, to 0.
+    From MKL 2025.1 on, PARDISO then takes no step. Older versions still take up to two when
+    pivots were perturbed (``iparm[13] > 0``); in MKL 2024 and older, 0 is also the default."""
+    solver.iparm[0] = 1
+    solver.iparm[7] = 0
+
+
 def _klu_solver(matrix: Any) -> Callable[[np.ndarray], np.ndarray]:
     """Factorize ``matrix`` with KLU (pyklu), and return a function which solves
     ``matrix @ x = b`` for a 1-d or 2-d ``b``."""

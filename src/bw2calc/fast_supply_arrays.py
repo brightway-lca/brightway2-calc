@@ -4,7 +4,7 @@ import numpy as np
 from scipy import sparse
 
 from bw2calc import PYPARDISO, UMFPACK
-from bw2calc.utils import lu_solver, resolve_direct_solver
+from bw2calc.utils import lu_solver, no_pardiso_refinement, resolve_direct_solver
 
 NO_FAST_SOLVER = (
     "`FastSupplyArraysMixin` only supported with PARDISO, UMFPACK, and KLU solvers, or with "
@@ -99,11 +99,19 @@ class FastSupplyArraysMixin:
         # ``_delete_solver_state`` releases the factorization in ``next()``.
         solver = self._own_pardiso_solver()
         solver.factorize(self.technosphere_matrix)
-
-        for demand_chunk in self._demand_chunks(demands, self.chunk_size):
-            b = solver._check_b(self.technosphere_matrix, demand_chunk)
-            solver.set_phase(33)
-            supply_arrays.append(solver._call_pardiso(self.technosphere_matrix, b))
+        previous = None
+        if not self.calculation_config.iterative_refinement:
+            previous = solver.iparm[[0, 7]]
+            no_pardiso_refinement(solver)
+        try:
+            for demand_chunk in self._demand_chunks(demands, self.chunk_size):
+                b = solver._check_b(self.technosphere_matrix, demand_chunk)
+                solver.set_phase(33)
+                supply_arrays.append(solver._call_pardiso(self.technosphere_matrix, b))
+        finally:
+            if previous is not None:
+                # Later solves with this solver, e.g. `lci()`, keep their settings
+                solver.iparm[[0, 7]] = previous
 
         return np.hstack(supply_arrays)
 

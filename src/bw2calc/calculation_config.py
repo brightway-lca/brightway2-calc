@@ -65,14 +65,19 @@ class CalculationConfig(BaseModel):
         is much slower, but run with ``"superlu"`` given explicitly. See
         https://github.com/brightway-lca/brightway2-calc/issues/184.
     iterative_refinement : bool
-        Let UMFPACK refine each solution of a factorized technosphere matrix. Default ``True``.
-        ``False`` skips the refinement, which makes each solve about 3x faster with reference
-        BLAS or OpenBLAS, but can lose accuracy on badly scaled matrices; see
-        https://github.com/brightway-lca/brightway2-calc/issues/184. Applies to solves which
-        reuse a factorization made by ``bw2calc.utils.lu_solver``: ``lci(factorize=True)``
-        and every later solve with ``self.solver``, and ``FastSupplyArraysMixin``. Solves
-        without ``factorize=True``, ``FastScoresOnlyMultiLCA.solve_adjoint``, and the reference
-        solves of ``IterativeLCA`` are always refined. No effect with PARDISO, KLU, or SuperLU.
+        Let UMFPACK or PARDISO refine each solution of a factorized technosphere matrix.
+        Default ``True``. ``False`` skips the refinement, which makes each solve about 3x faster
+        with UMFPACK (reference BLAS or OpenBLAS) and about 2x faster with PARDISO, but can lose
+        accuracy on badly scaled matrices; see
+        https://github.com/brightway-lca/brightway2-calc/issues/184. Applies to
+        ``lci(factorize=True)`` and every later solve which reuses that factorization, and to
+        ``FastSupplyArraysMixin``. Solves without ``factorize=True``,
+        ``FastScoresOnlyMultiLCA.solve_adjoint``, and the reference solves of ``IterativeLCA``
+        are always refined. With PARDISO the setting holds until the next Monte Carlo
+        iteration resets the solver, also for solves on a changed technosphere matrix. MKL
+        before 2025.1 still lets PARDISO refine when pivots were perturbed, and MKL 2024 and
+        older refine only then by default, so there it changes nothing. No effect with KLU or
+        SuperLU.
     cancellation_tolerance : "round-off", float, or None
         Technosphere entries which cancel to round-off residue are set to exactly zero, so that
         exchanges which are meant to cancel (e.g. 1.0 - 0.7 - 0.2 - 0.1) don't leave a residue
