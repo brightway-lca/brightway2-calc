@@ -1,5 +1,7 @@
 import functools
+import gc
 import time
+import weakref
 from pathlib import Path
 
 import bw_processing as bwp
@@ -651,6 +653,56 @@ def test_iterative_solver_exception_falls_back(caplog):
     failures = [r for r in caplog.records if r.getMessage().startswith("Iterative stage")]
     assert any("indefinite preconditioner" in r.getMessage() for r in failures)
     assert any(r.exc_info and r.exc_info[0] is ValueError for r in failures)
+    # Skipping a stage whose solver raises is a warning, as that is often a bug.
+    (skipped,) = [r for r in caplog.records if "times in a row" in r.getMessage()]
+    assert skipped.levelname == "WARNING"
+    assert "indefinite preconditioner" in skipped.getMessage()
+
+
+def test_iterative_skipping_nonconverging_solver_is_not_a_warning(caplog):
+    caplog.set_level("DEBUG", logger="bw2calc")
+
+    def solver(matrix, demand, **kwargs):
+        return np.full(demand.shape, np.nan), 1
+
+    lca = IterativeLCA(
+        {3: 1},
+        iter_solver=solver,
+        max_consecutive_failures=2,
+        data_objs=mc_basic,
+        calculation_config={"use_distributions": True, "seed": 42},
+    )
+    lca.lci()
+    for _ in range(3):
+        next(lca)
+    (skipped,) = [r for r in caplog.records if "times in a row" in r.getMessage()]
+    assert skipped.levelname == "INFO"
+    assert "raised" not in skipped.getMessage()
+
+
+def test_iterative_solver_exception_leaves_no_reference_cycle():
+    """The traceback of a kept exception refers to the frame which keeps it; the matrix
+    of a failed sample must be freed without the garbage collector."""
+
+    def solver(matrix, demand, **kwargs):
+        raise ValueError("breakdown")
+
+    lca = IterativeLCA(
+        {3: 1},
+        iter_solver=solver,
+        data_objs=mc_basic,
+        calculation_config={"use_distributions": True, "seed": 42},
+    )
+    lca.lci()
+    gc.collect()
+    gc.disable()
+    try:
+        next(lca)
+        matrix = weakref.ref(lca._prepared_technosphere_matrix)
+        next(lca)
+        assert matrix() is None
+    finally:
+        gc.enable()
 
 
 def test_iterative_fallback_solver_exception_falls_back_to_direct():

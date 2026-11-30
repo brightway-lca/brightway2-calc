@@ -248,6 +248,31 @@ def test_direct_fallback_factorizes_once_per_draw(basic_test_data, no_fast_solve
     assert lca._direct_batch is None
 
 
+def test_raising_solvers_fall_back_to_direct(basic_test_data, no_fast_solvers):
+    """An exception from the iterative solvers is a failed stage, not a failed run (#192)."""
+    calls = []
+
+    def solver(A, b, **kwargs):
+        calls.append(1)
+        raise ValueError("indefinite preconditioner")
+
+    lca = make(
+        basic_test_data,
+        linear_solver="iterative",
+        iter_solver=solver,
+        fallback_solver=solver,
+        max_consecutive_failures=2,
+        retry_after=None,
+    )
+    lca.calculate()
+    for _ in range(3):
+        next(lca)
+        np.testing.assert_allclose(lca.supply_array, solve_directly(lca), rtol=1e-6, atol=1e-12)
+    # Three demands, two stages, each skipped after two failures
+    assert len(calls) == 3 * 2 * 2
+    assert lca.solver_stats == {"reference": 3, "direct": 9}
+
+
 def test_stage_failures_counted_per_demand(basic_test_data, no_fast_solvers):
     """One hard demand is skipped, without the easy demands resetting its failure count."""
     calls = []
