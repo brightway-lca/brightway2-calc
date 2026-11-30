@@ -23,15 +23,14 @@ classifiers = [
 ]
 requires-python = ">=3.11"
 dependencies = [
-        "bw_processing >=1.6",
-        # NOTE: mirrors bw_processing#115, merged but unreleased; raise the bw_processing floor to the release that carries it
+        "bw_processing >=2.0",
         "fsspec >=2023.3.0",
-        "matrix_utils >=0.9",
-        "numpy >=1.23.2,<3",
-        "pandas >=1.5.0",
+        "matrix_utils >=1.0",
+        "numpy >=2,<3",
+        "pandas >=2.2.2",
         "pydantic >=2",
-        "scipy >=1.11",
-        "stats_arrays >=0.5.1",
+        "scipy >=1.13",
+        "stats_arrays >=5.0.1",
         "threadpoolctl >=3.0.0",
         "xarray >=2023.9.0",
 ]

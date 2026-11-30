@@ -3,7 +3,6 @@ import numpy as np
 import pytest
 from stats_arrays import LognormalUncertainty
 
-import bw2calc.calculation_config as cc
 from bw2calc import (
     LCA,
     CalculationConfig,
@@ -116,8 +115,7 @@ def test_extra_fields_forbidden():
         CalculationConfig(matrices={"biosphere_matrix": {"use_distribution": True}})
 
 
-def test_derive_group_seeds_passed(monkeypatch):
-    monkeypatch.setattr(cc, "MU_DERIVE_GROUP_SEEDS", True)
+def test_derive_group_seeds_passed():
     config = CalculationConfig(
         derive_group_seeds=False,
         matrices={"biosphere_matrix": {"derive_group_seeds": True}},
@@ -126,11 +124,7 @@ def test_derive_group_seeds_passed(monkeypatch):
     assert config.matrix_kwargs("biosphere_matrix")["derive_group_seeds"] is True
 
 
-def test_derive_group_seeds_needs_new_matrix_utils(monkeypatch):
-    monkeypatch.setattr(cc, "MU_DERIVE_GROUP_SEEDS", False)
-    with pytest.raises(ValueError, match="matrix_utils >= 0.10"):
-        CalculationConfig(derive_group_seeds=True).matrix_kwargs("technosphere_matrix")
-    # Not set, so not passed on
+def test_derive_group_seeds_not_passed_if_not_set():
     assert "derive_group_seeds" not in CalculationConfig().matrix_kwargs("technosphere_matrix")
 
 
@@ -219,7 +213,6 @@ def test_multi_lca_calculation_config():
 # https://github.com/brightway-lca/brightway2-calc/issues/189
 
 
-@pytest.mark.skipif(not cc.MU_DERIVE_GROUP_SEEDS, reason="Needs matrix_utils >= 0.10")
 def test_derive_group_seeds_independent_draws():
     lca = LCA(
         {1: 1},
@@ -231,7 +224,6 @@ def test_derive_group_seeds_independent_draws():
     assert abs(np.corrcoef(np.log(samples.T))[0, 1]) < 0.3
 
 
-@pytest.mark.skipif(not cc.MU_DERIVE_GROUP_SEEDS, reason="Needs matrix_utils >= 0.10")
 def test_derive_group_seeds_false_identical_draws():
     lca = LCA(
         {1: 1},
@@ -275,8 +267,7 @@ def test_matrices_invalid_dict_added_in_place():
         config.matrix_kwargs("biosphere_matrix")
 
 
-def test_matrix_explicit_none_overrides_global(monkeypatch):
-    monkeypatch.setattr(cc, "MU_DERIVE_GROUP_SEEDS", True)
+def test_matrix_explicit_none_overrides_global():
     config = CalculationConfig(
         seed=42,
         derive_group_seeds=False,
