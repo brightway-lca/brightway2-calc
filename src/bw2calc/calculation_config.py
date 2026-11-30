@@ -1,15 +1,9 @@
-import inspect
 import os
 import sys
 import warnings
 from typing import Annotated, Literal, Optional, Union
 
-import matrix_utils as mu
 from pydantic import BaseModel, ConfigDict, Field
-
-# ``derive_group_seeds`` was added in matrix_utils 0.10:
-# https://github.com/brightway-lca/matrix_utils/pull/52
-MU_DERIVE_GROUP_SEEDS = "derive_group_seeds" in inspect.signature(mu.MappedMatrix).parameters
 
 # ``MatrixConfig`` fields for which an explicit ``None`` overrides the global value
 NULLABLE = {"seed", "derive_group_seeds"}
@@ -52,8 +46,7 @@ class CalculationConfig(BaseModel):
         RNG seed, derived deterministically from the base seed, the matrix label and the group
         label, so groups don't draw correlated samples. If ``False``, every resource group uses
         the base seed directly, as in matrix_utils < 0.10. ``None`` (the default) uses the
-        matrix_utils default. Setting it requires matrix_utils >= 0.10. See
-        https://github.com/brightway-lca/brightway2-calc/issues/189.
+        matrix_utils default. See https://github.com/brightway-lca/brightway2-calc/issues/189.
     matrices : dict[str, MatrixConfig]
         Settings for individual matrices, keyed by matrix label (``technosphere_matrix``,
         ``biosphere_matrix``, ``characterization_matrix``, ``normalization_matrix``, or
@@ -142,10 +135,6 @@ class CalculationConfig(BaseModel):
         }
         derive_group_seeds = self._get(matrix_label, "derive_group_seeds")
         if derive_group_seeds is not None:
-            if not MU_DERIVE_GROUP_SEEDS:
-                raise ValueError(
-                    "`derive_group_seeds` requires matrix_utils >= 0.10; found " f"{mu.__version__}"
-                )
             kwargs["derive_group_seeds"] = derive_group_seeds
         return kwargs
 

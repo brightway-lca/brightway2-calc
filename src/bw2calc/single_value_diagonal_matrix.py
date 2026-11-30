@@ -32,8 +32,7 @@ class SingleValueDiagonalMatrix(MappedMatrix):
         * row_mapper: Optional instance of `ArrayMapper`. Used when matrices must align.
         * col_mapper: Optional instance of `ArrayMapper`. Used when matrices must align.
         * seed_override: Optional integer. Overrides the RNG seed given in the datapackage, if any.
-        * derive_group_seeds: Optional bool, passed to `MappedMatrix` if given. Needs
-          `matrix_utils >= 0.10`.
+        * derive_group_seeds: Optional bool, passed to `MappedMatrix` if given.
         * indexer_override: Parameter for custom indexers. See above.
         * diagonal: If True, only use the `row` indices to build a diagonal matrix.
         * custom_filter: Callable for function to filter data based on `indices` values. See above.
@@ -72,7 +71,7 @@ class SingleValueDiagonalMatrix(MappedMatrix):
             indexer_override=indexer_override,
             diagonal=True,
             custom_filter=custom_filter,
-            # Only passed on if given, as it needs matrix_utils >= 0.10
+            # Only passed on if given, so that `None` uses the matrix_utils default
             **({} if derive_group_seeds is None else {"derive_group_seeds": derive_group_seeds}),
         )
 
