@@ -69,6 +69,14 @@ class UnknownIndicesArray(BW2CalcError):
     pass
 
 
+class SharedIndicesArray(BW2CalcError):
+    """Resource groups with different ``global_index`` values share one indices array object.
+    ``GlobalIndexFilter`` finds a group by its indices array, so it can't filter these groups
+    with their own values. Raised instead of filtering one of them with the other's value."""
+
+    pass
+
+
 class MultipleValues(BW2CalcError):
     """Multiple values are present, but only one value is expected"""
 
