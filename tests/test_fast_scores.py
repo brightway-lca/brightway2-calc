@@ -205,7 +205,7 @@ def test_calculate_no_solver_error(basic_test_data, no_solvers_available):
     fsmlca._load_datapackages()
     fsmlca.build_precalculated()
 
-    with pytest.raises(ValueError, match="only supported with PARDISO and UMFPACK solvers"):
+    with pytest.raises(ValueError, match="only supported with PARDISO, UMFPACK, and KLU"):
         fsmlca.calculate()
 
 
@@ -219,7 +219,7 @@ def test_next_no_solver_error(basic_test_data, no_solvers_available):
     fsmlca._load_datapackages()
     fsmlca.build_precalculated()
 
-    with pytest.raises(ValueError, match="only supported with PARDISO and UMFPACK"):
+    with pytest.raises(ValueError, match="only supported with PARDISO, UMFPACK, and KLU"):
         next(fsmlca)
 
 

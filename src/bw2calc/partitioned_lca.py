@@ -363,7 +363,8 @@ class PartitionedMonteCarloLCA(Iterator):
             demand={0: 1.0},
             data_objs=self.static_packages,
             calculation_config=CalculationConfig(
-                cancellation_tolerance=self.calculation_config.cancellation_tolerance
+                cancellation_tolerance=self.calculation_config.cancellation_tolerance,
+                direct_solver=self.calculation_config.direct_solver,
             ),
         )
         static_lca.load_lci_data()

@@ -21,6 +21,14 @@ except ImportError:
 
 needs_umfpack = pytest.mark.skipif(not HAS_UMFPACK, reason="scikit-umfpack not installed")
 
+
+@pytest.fixture(autouse=True)
+def without_klu(monkeypatch):
+    """These tests expect `lu_solver` to use SuperLU without UMFPACK, so hide KLU, which
+    "auto" would pick before SuperLU. KLU is tested in `test_direct_solver.py`."""
+    monkeypatch.setattr(utils, "KLU", False)
+
+
 fixture_dir = Path(__file__).resolve().parent / "fixtures"
 
 

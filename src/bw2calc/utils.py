@@ -1,6 +1,6 @@
 import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Union
+from typing import Any, Callable, Iterable, Iterator, Optional, Union
 
 import bw_processing as bwp
 import numpy as np
@@ -10,13 +10,22 @@ from fsspec.implementations.zip import ZipFileSystem
 from scipy import sparse
 from scipy.sparse.linalg import splu
 
-from bw2calc import UMFPACK
+from bw2calc import KLU, PYPARDISO, UMFPACK
 from bw2calc.errors import (
     InconsistentGlobalIndex,
     InvalidReferenceFlags,
     SharedIndicesArray,
+    SolverNotAvailable,
     UnknownIndicesArray,
 )
+
+# In the order "auto" tries them; SuperLU, from scipy, is always available.
+DIRECT_SOLVERS = ("pardiso", "umfpack", "klu", "superlu")
+INSTALL_HINTS = {
+    "pardiso": "install pypardiso (x86_64 only)",
+    "umfpack": "install scikit-umfpack, e.g. from conda-forge",
+    "klu": "install pyklu, e.g. with `pip install bw2calc[solvers]`",
+}
 
 
 def get_seed(seed=None):
@@ -216,38 +225,90 @@ def relative_residual(matrix: Any, solution: Any, rhs: Any) -> np.ndarray:
     return np.divide(residual, scale, out=residual.copy(), where=scale > 0)
 
 
-def lu_solver(
-    matrix: Any, copy: bool = True, refine: bool = True
-) -> Callable[[np.ndarray], np.ndarray]:
-    """Factorize the square sparse ``matrix`` ``A`` with UMFPACK, if installed, or SuperLU,
-    and return a function which solves ``A x = b`` for a 1-d ``b``. Not for PARDISO, which
-    has its own factorization.
+def resolve_direct_solver(
+    choice: str = "auto",
+    *,
+    pardiso: Optional[bool] = None,
+    umfpack: Optional[bool] = None,
+    klu: Optional[bool] = None,
+) -> str:
+    """The direct solver to use for ``choice``, one of ``"auto"`` or ``DIRECT_SOLVERS``.
 
-    This factorizes ``A^T`` and solves the transposed system ``(A^T)^T x = b``, instead of
-    factorizing ``A``. Both are correct, but LU factorization picks a column ordering to
-    limit fill-in, and technosphere matrices have far less fill transposed. On ecoinvent
-    3.9 cutoff (21,255 x 21,255), single-threaded, factorizing ``A`` took 52 s with
-    SuperLU and 3.2 s with UMFPACK, and ``A^T`` took 1.7 s and 0.3 s, with 8.6x fewer
+    ``"auto"`` picks the first installed solver of PARDISO, UMFPACK, KLU, and SuperLU, which
+    is always installed. Any other choice is returned as is, or raises
+    ``SolverNotAvailable`` if it isn't installed.
+
+    ``pardiso``, ``umfpack``, and ``klu`` say whether that solver is installed; ``None``
+    uses ``PYPARDISO``, ``UMFPACK``, and ``KLU`` from ``bw2calc``. Modules which test for an
+    installed solver with their own flags pass them here."""
+    installed = {
+        "pardiso": PYPARDISO if pardiso is None else pardiso,
+        "umfpack": UMFPACK if umfpack is None else umfpack,
+        "klu": KLU if klu is None else klu,
+        "superlu": True,
+    }
+    if choice == "auto":
+        return next(name for name in DIRECT_SOLVERS if installed[name])
+    if choice not in installed:
+        raise ValueError(f"Unknown direct solver {choice!r}; use 'auto' or one of {DIRECT_SOLVERS}")
+    if not installed[choice]:
+        raise SolverNotAvailable(
+            f"The direct solver {choice!r} isn't installed; {INSTALL_HINTS[choice]}, or choose "
+            "another `CalculationConfig.direct_solver`"
+        )
+    return choice
+
+
+def lu_solver(
+    matrix: Any,
+    copy: bool = True,
+    refine: bool = True,
+    solver: str = "auto",
+    transpose: bool = False,
+) -> Callable[[np.ndarray], np.ndarray]:
+    """Factorize the square sparse ``matrix`` ``A`` with UMFPACK, KLU, or SuperLU, and return
+    a function which solves ``A x = b`` for a 1-d ``b``. Not for PARDISO, which has its own
+    factorization.
+
+    ``solver`` is ``"umfpack"``, ``"klu"``, ``"superlu"``, or ``"auto"``, the first of these
+    which is installed; see ``resolve_direct_solver``. ``transpose=True`` solves
+    ``A^T x = b`` instead.
+
+    UMFPACK and SuperLU factorize ``A^T`` and solve the transposed system ``(A^T)^T x = b``,
+    instead of factorizing ``A``. Both are correct, but LU factorization picks a column
+    ordering to limit fill-in, and technosphere matrices have far less fill transposed. On
+    ecoinvent 3.9 cutoff (21,255 x 21,255), single-threaded, factorizing ``A`` took 52 s
+    with SuperLU and 3.2 s with UMFPACK, and ``A^T`` took 1.7 s and 0.3 s, with 8.6x fewer
     nonzeros in the SuperLU factors, so each solve is faster too; see
     https://github.com/brightway-lca/brightway2-calc/issues/176. ``scipy``'s ``spsolve``
     does the same with a CSR matrix, so this is also what ``LCA`` does without
     ``factorize=True``. Don't use ``scipy.sparse.linalg.factorized(A.tocsc())``, which
-    factorizes ``A``.
+    factorizes ``A``. With ``transpose=True``, they factorize ``A^T`` too, and solve with it
+    directly. pyklu can't solve with the transpose of its factors, so KLU factorizes ``A``,
+    or ``A^T`` for ``transpose=True``; its fill-reducing ordering, AMD on the pattern of
+    ``A + A^T`` in each block of the block triangular form, is the same for both.
 
     Matrix formats: SuperLU and UMFPACK both factorize CSC matrices, and UMFPACK fails on
     CSR; see https://github.com/brightway-lca/brightway2-calc/issues/132. The CSC form of
     ``A^T`` has the same arrays as the CSR form of ``A``, which is what ``LCA`` builds, so
     ``matrix.tocsr().T`` is CSC without any conversion. Other formats are converted to CSR
-    first.
+    first. KLU always gets its own CSC copy, with int32 indices.
 
     :param copy: UMFPACK reads the matrix again in each solve for iterative refinement, so
         by default it gets a copy of ``matrix``. Pass ``False`` for a matrix which is never
         changed after this call, to skip that copy. No copy is needed, or made, if ``refine``
-        is ``False``, or with SuperLU.
+        is ``False``, or with SuperLU or KLU.
     :param refine: UMFPACK's iterative refinement (two steps by default) is most of each
         solve. ``False`` skips it, which is about 3x faster with reference BLAS or OpenBLAS
         but can lose accuracy on badly scaled matrices; see
-        https://github.com/brightway-lca/brightway2-calc/issues/184. Ignored by SuperLU."""
+        https://github.com/brightway-lca/brightway2-calc/issues/184. Ignored by SuperLU and
+        KLU, which don't refine."""
+    if solver == "pardiso":
+        raise ValueError("`lu_solver` doesn't factorize with PARDISO")
+    solver = resolve_direct_solver(solver, pardiso=False)
+    if solver == "klu":
+        return _klu_solver(matrix.T if transpose else matrix)
+
     # CSC, and a view on `matrix`'s arrays if it is CSR.
     transposed = matrix.tocsr().T
     if transposed.dtype != np.float64 or not transposed.has_canonical_format:
@@ -261,11 +322,12 @@ def lu_solver(
         transposed.sum_duplicates()
         transposed.sort_indices()
 
-    if not UMFPACK:
+    if solver == "superlu":
         # `splu` copies the values into its factors, and `solve` doesn't read the matrix
         # again, so changes to `matrix` afterwards don't matter.
         factorization = splu(transposed)
-        return lambda b: factorization.solve(b, trans="T")
+        trans = "N" if transpose else "T"
+        return lambda b: factorization.solve(b, trans=trans)
 
     import scikits.umfpack as umfpack  # noqa: PLC0415
 
@@ -286,14 +348,44 @@ def lu_solver(
     if not refine:
         context.control[umfpack.UMFPACK_IRSTEP] = 0
     context.numeric(transposed)
+    # `UMFPACK_At` solves with the transpose of the factorized `A^T`, i.e. `A`.
+    system = umfpack.UMFPACK_A if transpose else umfpack.UMFPACK_At
 
     def solve(b: np.ndarray) -> np.ndarray:
-        # `UMFPACK_At` solves with the transpose of the factorized `A^T`, i.e. `A`.
         # Ignoring warnings as `scipy` does; see scipy/scipy#16523.
         with np.errstate(divide="ignore", invalid="ignore"):
-            return context.solve(umfpack.UMFPACK_At, transposed, b, autoTranspose=False)
+            return context.solve(system, transposed, b, autoTranspose=False)
 
     return solve
+
+
+def _klu_solver(matrix: Any) -> Callable[[np.ndarray], np.ndarray]:
+    """Factorize ``matrix`` with KLU (pyklu), and return a function which solves
+    ``matrix @ x = b`` for a 1-d or 2-d ``b``."""
+    from PyKLU import Klu  # noqa: PLC0415
+
+    # pyklu needs a `csc_matrix`, not a `csc_array`, with int32 indices, and KLU doesn't
+    # accept duplicate entries. A copy, so that none of this changes `matrix`; KLU copies
+    # the values into its factors, so later changes to `matrix` don't matter either.
+    csc = sparse.csc_matrix(matrix, dtype=np.float64, copy=True)
+    csc.sum_duplicates()
+    if max(csc.nnz, csc.shape[0]) > np.iinfo(np.int32).max:
+        raise ValueError("KLU (pyklu) only supports matrices with int32 indices")
+    csc.indices = csc.indices.astype(np.int32)
+    csc.indptr = csc.indptr.astype(np.int32)
+    factorization = Klu(csc)
+
+    # pyklu doesn't report a failed factorization, e.g. of a singular matrix: each solve
+    # then prints "klu_solve failed" and returns `b` unchanged. A failed solve leaves a
+    # random `b` exactly as it was; a successful one only does if `A b = b`.
+    if csc.shape[0]:
+        probe = np.random.default_rng(42).random(csc.shape[0])
+        if np.array_equal(factorization.solve(probe), probe) and not np.allclose(
+            csc @ probe, probe
+        ):
+            raise RuntimeError("KLU couldn't factorize the matrix; it is probably singular")
+
+    return factorization.solve
 
 
 def reference_entries(mapped_matrix) -> tuple:

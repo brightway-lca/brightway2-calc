@@ -39,7 +39,16 @@ It seems like you have an AMD/INTEL x64 architecture, but haven't installed pypa
 Installing it could give you much faster calculations.
 """
 
-PYPARDISO, UMFPACK = False, False
+PYPARDISO, UMFPACK, KLU = False, False, False
+
+try:
+    # KLU via pyklu, from the `solvers` extra. Only used if chosen with
+    # `CalculationConfig.direct_solver`, or by "auto" without PARDISO and UMFPACK.
+    import PyKLU
+
+    KLU = True
+except ImportError:
+    pass
 
 try:
     from pypardiso import factorized, spsolve
@@ -53,7 +62,9 @@ except ImportError:
 
         UMFPACK = True
     except ModuleNotFoundError:
-        if pltf in ARM:
+        if KLU:
+            pass
+        elif pltf in ARM:
             warnings.warn(UMFPACK_WARNING)
         elif pltf in AMD_INTEL:
             warnings.warn(PYPARDISO_WARNING)

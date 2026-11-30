@@ -37,10 +37,11 @@ def make(data, **kwargs):
 
 @pytest.fixture
 def no_fast_solvers():
-    """The iterative solver doesn't need PARDISO or UMFPACK."""
+    """The iterative solver doesn't need PARDISO, UMFPACK, or KLU."""
     with (
         patch("bw2calc.fast_scores.PYPARDISO", False),
         patch("bw2calc.fast_scores.UMFPACK", False),
+        patch("bw2calc.utils.KLU", False),
     ):
         yield
 
@@ -86,7 +87,7 @@ def test_iterative_monte_carlo_matches_direct(basic_test_data, no_fast_solvers):
 
 
 def test_iterative_without_fast_solvers_direct_raises(basic_test_data, no_fast_solvers):
-    with pytest.raises(ValueError, match="only supported with PARDISO and UMFPACK"):
+    with pytest.raises(ValueError, match="only supported with PARDISO, UMFPACK, and KLU"):
         make(basic_test_data).calculate()
 
 
@@ -213,7 +214,7 @@ def test_iterative_lca_reset_reference(basic_test_data):
 def test_adjoint_without_fast_solvers_raises(basic_test_data, no_fast_solvers):
     lca = make(basic_test_data, linear_solver="auto", calculation_config={})
     lca.direction = "adjoint"
-    with pytest.raises(ValueError, match="only supported with PARDISO and UMFPACK"):
+    with pytest.raises(ValueError, match="only supported with PARDISO, UMFPACK, and KLU"):
         lca.calculate()
 
 

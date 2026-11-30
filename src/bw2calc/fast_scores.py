@@ -5,12 +5,12 @@ import numpy as np
 import xarray
 from scipy import sparse
 
-from bw2calc import PYPARDISO, UMFPACK, factorized
-from bw2calc.errors import InaccurateSolution
+from bw2calc import PYPARDISO, UMFPACK
+from bw2calc.errors import InaccurateSolution, SolverNotAvailable
 from bw2calc.fast_supply_arrays import FastSupplyArraysMixin, demands_count
 from bw2calc.iterative_lca import IterativeSolverMixin
 from bw2calc.multi_lca import MultiLCA
-from bw2calc.utils import as_columns, relative_residual
+from bw2calc.utils import as_columns, lu_solver, relative_residual, resolve_direct_solver
 
 if PYPARDISO:
     from pypardiso.pardiso_wrapper import PyPardisoError, PyPardisoSolver
@@ -20,9 +20,11 @@ else:
 DIRECTIONS = ("auto", "forward", "adjoint")
 LINEAR_SOLVERS = ("direct", "iterative", "auto")
 NO_FAST_SOLVER = (
-    "`FastScoresOnlyMultiLCA` only supported with PARDISO and UMFPACK solvers, or with the "
+    "`FastScoresOnlyMultiLCA` only supported with PARDISO, UMFPACK, and KLU solvers, with "
+    'SuperLU chosen explicitly (`CalculationConfig(direct_solver="superlu")`), or with the '
     'iterative solver in the forward direction (`linear_solver="iterative"`)'
 )
+SOLVER_LABELS = {"umfpack": "UMFPACK", "klu": "KLU", "superlu": "SuperLU"}
 DEFAULT_DIRECTION_WARNING = """The default `direction` of `FastScoresOnlyMultiLCA` will change from "forward" to "auto" in a future release.
 This calculation has more demands ({demands}) than impact category combinations ({categories}), so "auto" would use the faster adjoint direction.
 The scores are the same, but the adjoint direction doesn't calculate `supply_array`.
@@ -133,10 +135,19 @@ class FastScoresOnlyMultiLCA(IterativeSolverMixin, MultiLCA, FastSupplyArraysMix
         self.residual_tolerance = residual_tolerance
 
         # The iterative solver doesn't use `FastSupplyArraysMixin`
-        if UMFPACK and self.linear_solver != "iterative":
-            warnings.warn(
-                """Using UMFPACK - the speedups in `FastSupplyArraysMixin` work better when using PARDISO"""  # noqa: E501
-            )
+        if self.linear_solver != "iterative":
+            try:
+                solver = resolve_direct_solver(
+                    self.calculation_config.direct_solver, pardiso=PYPARDISO, umfpack=UMFPACK
+                )
+            except SolverNotAvailable:
+                # Raised again by the first solve
+                solver = None
+            if solver in SOLVER_LABELS and not self._superlu_by_default(solver):
+                warnings.warn(
+                    f"Using {SOLVER_LABELS[solver]} - the speedups in `FastSupplyArraysMixin` "
+                    "work better when using PARDISO"
+                )
 
     @property
     def direction(self) -> str:
@@ -269,16 +280,16 @@ class FastScoresOnlyMultiLCA(IterativeSolverMixin, MultiLCA, FastSupplyArraysMix
         """
         # Checked before loading for the direct solver, so this fails fast; `"auto"` needs
         # the loaded data to decide.
-        if not (PYPARDISO or UMFPACK or self.linear_solver != "direct"):
-            raise ValueError(NO_FAST_SOLVER)
+        if self.linear_solver == "direct":
+            self._fast_direct_solver()
 
         if not hasattr(self, "technosphere_matrix"):
             self._load_datapackages()
             self.build_precalculated()
 
         iterative = self._use_iterative(len(self.demand_keys)) and not self._use_adjoint()
-        if not (PYPARDISO or UMFPACK or iterative):
-            raise ValueError(NO_FAST_SOLVER)
+        if not iterative:
+            self._fast_direct_solver()
 
         # The setter checks this too, but `use_arrays`, `use_distributions`, or `selective_use`
         # can be changed after the direction is set
@@ -376,6 +387,19 @@ class FastScoresOnlyMultiLCA(IterativeSolverMixin, MultiLCA, FastSupplyArraysMix
             self.guess = supply_array.copy()
         return supply_array
 
+    def _superlu_by_default(self, solver: str) -> bool:
+        return solver == "superlu" and self.calculation_config.direct_solver == "auto"
+
+    def _fast_direct_solver(self) -> str:
+        """The direct solver for ``calculation_config.direct_solver``; raises if that is
+        ``"auto"`` and only SuperLU is installed, as SuperLU is much slower."""
+        solver = resolve_direct_solver(
+            self.calculation_config.direct_solver, pardiso=PYPARDISO, umfpack=UMFPACK
+        )
+        if self._superlu_by_default(solver):
+            raise ValueError(NO_FAST_SOLVER)
+        return solver
+
     def _use_adjoint(self) -> bool:
         if self.direction == "auto":
             return self._auto_is_adjoint()
@@ -435,7 +459,8 @@ class FastScoresOnlyMultiLCA(IterativeSolverMixin, MultiLCA, FastSupplyArraysMix
         if rhs.shape[1] == 0:
             return np.zeros((transposed.shape[1], 0))
 
-        if PYPARDISO:
+        solver_name = self._fast_direct_solver()
+        if solver_name == "pardiso":
             matrix = transposed.tocsr()
             solver = PyPardisoSolver()
             try:
@@ -448,18 +473,16 @@ class FastScoresOnlyMultiLCA(IterativeSolverMixin, MultiLCA, FastSupplyArraysMix
                 except PyPardisoError:
                     # Nothing to release if factorization failed; don't hide the original error
                     pass
-        elif UMFPACK:
-            # This system is `A^T y = rhs`, so factorizing `A^T` here is already the fast
-            # orientation; `lu_solver(transposed)` would factorize `A`, which has much more
-            # fill-in (see `bw2calc.utils.lu_solver`). `transposed` is CSC, a view on the
-            # CSR technosphere matrix, so `tocsc()` doesn't convert anything; UMFPACK needs
-            # CSC, see https://github.com/brightway-lca/brightway2-calc/issues/132.
-            solve = factorized(transposed.tocsc())
-            solution = np.column_stack([solve(column) for column in rhs.T])
         else:
-            raise ValueError(
-                "`FastScoresOnlyMultiLCA` only supported with PARDISO and UMFPACK solvers"
+            # This system is `A^T y = rhs`; with `transpose=True`, UMFPACK and SuperLU
+            # factorize `A^T`, the fast orientation, and solve with it directly, and KLU
+            # factorizes `A^T` (see `bw2calc.utils.lu_solver`). Always refined, whatever
+            # `calculation_config.iterative_refinement` says. The matrix doesn't change during
+            # this call, so UMFPACK doesn't need a copy.
+            solve = lu_solver(
+                self.technosphere_matrix, copy=False, solver=solver_name, transpose=True
             )
+            solution = np.column_stack([solve(column) for column in rhs.T])
 
         # pypardiso squeezes its result, which drops dimensions for a single column or product
         return np.asarray(solution).reshape(transposed.shape[1], rhs.shape[1])
