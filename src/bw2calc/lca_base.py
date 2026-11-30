@@ -103,6 +103,11 @@ class LCABase(Iterator):
             # instead. Refined, like scipy's UMFPACK solves. No copy is needed, as `matrix`
             # doesn't change during this call, and the factorization is discarded afterwards.
             # See https://github.com/brightway-lca/brightway2-calc/issues/211
+            if rhs.shape[0] != matrix.shape[0]:
+                # As scipy's `spsolve`, and before the factorization, not after it
+                raise ValueError(
+                    f"matrix - rhs dimension mismatch ({matrix.shape} - {rhs.shape[0]})"
+                )
             return _solve_columns(lu_solver(matrix, copy=False, solver="umfpack"), rhs)
         # Not `bw2calc.spsolve`, which is pypardiso's if it is installed. Like `lu_solver`,
         # this factorizes the transpose of a CSR matrix.

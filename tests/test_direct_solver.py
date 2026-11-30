@@ -355,6 +355,18 @@ def test_umfpack_matrix_rhs_uses_umfpack(fixture_dir):
     assert np.allclose(lca.technosphere_matrix @ result, rhs)
 
 
+def test_umfpack_matrix_rhs_wrong_row_count(fixture_dir):
+    # Also without scikit-umfpack: the shapes are checked before the factorization
+    lca = LCA({100: 1}, **example_lca_kwargs(fixture_dir))
+    lca.load_lci_data()
+    calls, (lu_patch, spsolve_patch) = umfpack_only()
+    rhs = np.ones((lca.technosphere_matrix.shape[0] - 1, 2))
+    solver_patch = patch.object(LCA, "_direct_solver", return_value="umfpack")
+    with lu_patch, spsolve_patch, solver_patch, pytest.raises(ValueError, match="mismatch"):
+        lca._spsolve(lca.technosphere_matrix, rhs)
+    assert calls == []
+
+
 @needs_umfpack
 def test_umfpack_invert_technosphere_matrix_uses_umfpack(fixture_dir):
     lca = LCA(
