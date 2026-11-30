@@ -93,6 +93,9 @@ class IterativeSolverMixin:
         # Preconditioner used by the last run of the iterative stage: "production_pivots",
         # "diagonal", or `None`. Set in `_run_stage`.
         self.preconditioner_source = None
+        # `repr` of the exception the solver raised in the last run of an iterative
+        # stage, or `None`. Set in `_run_stage`.
+        self._last_stage_exception = None
         self._clear_pivot_map()
         # Prepared CSR copy used by the iterative solver; don't replace
         # `technosphere_matrix`, as Monte Carlo iteration mutates the matrix held by
@@ -453,10 +456,20 @@ class IterativeSolverMixin:
 
             kwargs["callback"] = callback
 
+        error = self._last_stage_exception = None
         try:
             solution, info = self._call_solver(solver, matrix, demand, kwargs)
         except _TimeLimitExceeded:
             solution, info = (None if trust_info else last_iterate), "time limit"
+        except TypeError:
+            # Usually a solver with the wrong signature: a usage error, not a failed solve.
+            raise
+        except Exception as exc:
+            # Some solvers signal failure by raising instead of returning a non-zero
+            # `info`, e.g. MINRES with an indefinite preconditioner. Treat that like any
+            # other failure, so that one bad Monte Carlo sample doesn't stop the run.
+            solution, info, error = None, f"exception: {exc!r}", exc
+            self._last_stage_exception = repr(exc)
         if solution is not None:
             solution = np.array(solution)
             if (info == 0 or not trust_info) and self._solution_is_acceptable(
@@ -470,6 +483,7 @@ class IterativeSolverMixin:
             "Iterative stage %s failed (info=%s)",
             stage,
             info,
+            exc_info=error,
             extra={
                 "stage": stage,
                 "info": info,
@@ -478,6 +492,10 @@ class IterativeSolverMixin:
                 "time_limit": time_limit,
             },
         )
+        # The traceback of `error` refers to this frame, and this frame to `error`: a
+        # reference cycle, which would keep the matrix and the preconditioner alive
+        # until the garbage collector finds it.
+        del error
         return None
 
     def _stage_skipped(self, stage: str, key: Hashable = None) -> bool:
@@ -520,11 +538,17 @@ class IterativeSolverMixin:
                 return solution
             self._consecutive_failures[key, stage] += 1
             if self._stage_skipped(stage, key):
-                logger.info(
-                    "Iterative stage %s failed %s times in a row; skipping it for %s solves",
+                # A solver which doesn't converge is normal for hard samples, but one
+                # which raises is often a bug in the solver, and a stage which is
+                # skipped without notice looks like an inexplicably slow calculation.
+                exception = self._last_stage_exception
+                logger.log(
+                    logging.INFO if exception is None else logging.WARNING,
+                    "Iterative stage %s failed %s times in a row; skipping it for %s solves%s",
                     stage,
                     self._consecutive_failures[key, stage],
                     "all further" if self.retry_after is None else self.retry_after,
+                    "" if exception is None else f". The solver raised {exception}",
                 )
 
         self.solver_stats["direct"] += 1
@@ -728,7 +752,15 @@ class IterativeLCA(IterativeSolverMixin, LCA):
     the true residual is checked against
     ``residual_factor * max(rtol * ||b||, atol)`` instead.
 
-    Every rejected solution is logged as a debug message on the ``bw2calc`` logger.
+    An exception raised by ``iter_solver`` or ``fallback_solver`` counts as a failure of
+    that stage, and the next stage runs; some solvers raise instead of returning a
+    non-zero ``info``, e.g. MINRES with an indefinite preconditioner. A ``TypeError``
+    still propagates, as it usually means the solver has the wrong signature.
+
+    Every rejected solution and solver exception is logged as a debug message on the
+    ``bw2calc`` logger. When a stage is skipped after ``max_consecutive_failures``
+    failures, and the last one was an exception, this is logged as a warning, with the
+    exception; otherwise as an info message.
 
     Jacobi preconditioner
     ---------------------
