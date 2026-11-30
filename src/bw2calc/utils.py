@@ -242,7 +242,9 @@ def estimate_forward_error(
     so it catches the second case without rejecting the first.
 
     Columns where ``x`` is zero have an error of zero if the correction is zero too, and
-    infinity otherwise. Non-finite solutions give NaN or infinity.
+    infinity otherwise. Columns where ``x`` has a NaN or infinite entry have an error of NaN,
+    whatever ``solve`` returns for their residual, so that they never pass a
+    ``error <= tolerance`` check.
 
     Returns a 1-d array with one value per column of ``rhs``."""
     rhs = as_columns(rhs)
@@ -251,10 +253,14 @@ def estimate_forward_error(
         correction = as_columns(solve(rhs - matrix @ solution))
         error = np.linalg.norm(correction, axis=0)
         norm = np.linalg.norm(solution, axis=0)
+        # Not `norm > 0` alone: an infinite norm would give an error of zero
+        usable = np.isfinite(norm) & (norm > 0)
         return np.where(
-            norm > 0,
-            error / np.where(norm > 0, norm, 1),
-            np.where(error == 0, 0.0, np.where(np.isnan(error), np.nan, np.inf)),
+            usable,
+            error / np.where(usable, norm, 1),
+            np.where(
+                ~np.isfinite(norm) | np.isnan(error), np.nan, np.where(error == 0, 0.0, np.inf)
+            ),
         )
 
 

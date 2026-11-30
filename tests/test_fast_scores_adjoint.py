@@ -7,15 +7,36 @@ import pytest
 from scipy import sparse
 
 import bw2calc.fast_scores as fast_scores_module
-from bw2calc.errors import InaccurateSolution, OutsideTechnosphere
+from bw2calc.errors import InaccurateSolution, OutsideTechnosphere, SolverNotAvailable
 from bw2calc.fast_scores import PYPARDISO, UMFPACK, FastScoresOnlyMultiLCA
 from bw2calc.multi_lca import MultiLCA
-from bw2calc.utils import estimate_forward_error, get_datapackage, relative_residual
+from bw2calc.utils import (
+    DIRECT_SOLVERS,
+    estimate_forward_error,
+    get_datapackage,
+    relative_residual,
+    resolve_direct_solver,
+)
 
 pytestmark = pytest.mark.filterwarnings("ignore:Using UMFPACK")
 
 needs_solver = pytest.mark.skipif(
     not (PYPARDISO or UMFPACK), reason="Fast sparse solvers not installed"
+)
+
+
+def installed(solver: str) -> bool:
+    try:
+        resolve_direct_solver(solver)
+    except SolverNotAvailable:
+        return False
+    return True
+
+
+# The adjoint error check with every installed solver, chosen explicitly, so that SuperLU is
+# tested too
+each_solver = pytest.mark.parametrize(
+    "solver", [solver for solver in DIRECT_SOLVERS if installed(solver)]
 )
 
 
@@ -232,13 +253,14 @@ def test_solve_adjoint_single_column(basic_test_data):
     assert np.allclose(lca.technosphere_matrix.T @ solution[:, 0], rhs)
 
 
-@needs_solver
-def test_forward_error_check_raises(basic_test_data):
+@each_solver
+def test_forward_error_check_raises(basic_test_data, solver):
     lca = FastScoresOnlyMultiLCA(
         demands=basic_test_data["demands"],
         method_config=basic_test_data["config"],
         data_objs=basic_test_data["dps"],
         direction="adjoint",
+        calculation_config={"direct_solver": solver},
     )
     with corrupt_adjoint_solves(lambda solution: solution * 1.01):
         with pytest.raises(InaccurateSolution, match="forward error of 1.0..e-02"):
@@ -269,14 +291,18 @@ def test_residual_tolerance_deprecated(basic_test_data):
         assert adjoint_lca(basic_test_data).adjoint_max_error == 1e-6
 
 
-@needs_solver
-def test_forward_error_check_raises_on_nearly_singular_technosphere(basic_test_data):
-    """With two almost identical activities, the solution is inaccurate, and is rejected."""
-    lca = fast_scores(basic_test_data, direction="adjoint")
+@each_solver
+def test_forward_error_check_raises_on_nearly_singular_technosphere(basic_test_data, solver):
+    """With two almost proportional activities, the solution can't be trusted, and is rejected."""
+    lca = fast_scores(
+        basic_test_data, direction="adjoint", calculation_config={"direct_solver": solver}
+    )
     matrix = lca.technosphere_matrix.toarray()
-    # Two activities with almost the same inputs and outputs
-    matrix[:, 1] = matrix[:, 0]
-    matrix[1, 1] += 1e-15 * abs(matrix).max()
+    # Two activities with almost proportional inputs and outputs. A third, not a copy: KLU
+    # and SuperLU solve a matrix with two almost identical columns of these round numbers
+    # without any rounding error, so that solution is accurate, and passes the check.
+    matrix[:, 1] = matrix[:, 0] / 3
+    matrix[1, 1] *= 1 + 1e-14
     lca.technosphere_matrix = sparse.csr_matrix(matrix)
     with np.errstate(all="ignore"), warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -341,9 +367,9 @@ def adjoint_lca(data, **kwargs):
     )
 
 
-@needs_solver
-def test_residual_check_raises_on_nan(basic_test_data):
-    lca = adjoint_lca(basic_test_data)
+@each_solver
+def test_residual_check_raises_on_nan(basic_test_data, solver):
+    lca = adjoint_lca(basic_test_data, calculation_config={"direct_solver": solver})
 
     def with_nan(solution):
         solution[0, 0] = np.nan
@@ -594,6 +620,21 @@ def test_estimate_forward_error():
 
     assert estimate_forward_error(matrix, [1.0, 1], [2.0, 4], solve).shape == (1,)
     assert np.isnan(estimate_forward_error(matrix, [np.nan, 1.0], [2.0, 4.0], solve)[0])
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("correction", [0.0, 1.0, np.nan, np.inf])
+def test_estimate_forward_error_non_finite_solution(bad, correction):
+    """NaN, whatever `solve` returns for the non-finite residual, even zeros."""
+    matrix = sparse.csr_matrix(np.array([[2.0, 0], [0, 4]]))
+    errors = estimate_forward_error(
+        matrix,
+        [[bad, 1.0], [1.0, 1.0]],
+        [[2.0, 2.0], [4.0, 4.0]],
+        lambda rhs: np.full_like(rhs, correction),
+    )
+    assert np.isnan(errors[0])
+    assert not errors[0] <= 1e-6
 
 
 def test_estimate_forward_error_nearly_singular():
