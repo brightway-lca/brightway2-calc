@@ -293,16 +293,22 @@ def test_residual_tolerance_deprecated(basic_test_data):
 
 @each_solver
 def test_forward_error_check_raises_on_nearly_singular_technosphere(basic_test_data, solver):
-    """With two almost proportional activities, the solution can't be trusted, and is rejected."""
+    """With two almost proportional activities, the solution is much less accurate.
+
+    The size of the estimate depends on how the rounding errors fall, and varies by orders of
+    magnitude between solvers and platforms (about 1e-8 to 1e-4 here), so this test uses a
+    tolerance well below that range, which the well-conditioned system still passes."""
     lca = fast_scores(
-        basic_test_data, direction="adjoint", calculation_config={"direct_solver": solver}
+        basic_test_data,
+        direction="adjoint",
+        adjoint_max_error=1e-12,
+        calculation_config={"direct_solver": solver},
     )
-    matrix = lca.technosphere_matrix.toarray()
-    # Two activities with almost proportional inputs and outputs. A third, not a copy: KLU
-    # and SuperLU solve a matrix with two almost identical columns of these round numbers
-    # without any rounding error, so that solution is accurate, and passes the check.
-    matrix[:, 1] = matrix[:, 0] / 3
-    matrix[1, 1] *= 1 + 1e-14
+    # Dense, so that the elimination rounds; solvers can solve a sparse matrix of round
+    # numbers with two almost identical columns exactly, and that solution passes the check
+    rng = np.random.default_rng(0)
+    matrix = np.eye(6) - 0.1 * rng.random((6, 6))
+    matrix[:, 1] = matrix[:, 0] / 3 + 1e-13 * rng.random(6)
     lca.technosphere_matrix = sparse.csr_matrix(matrix)
     with np.errstate(all="ignore"), warnings.catch_warnings():
         warnings.simplefilter("ignore")
