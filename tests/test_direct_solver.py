@@ -13,7 +13,15 @@ import pytest
 from pydantic import ValidationError
 from scipy import sparse
 
-from bw2calc import KLU, LCA, CalculationConfig, FastScoresOnlyMultiLCA, IterativeLCA, MultiLCA
+from bw2calc import (
+    KLU,
+    LCA,
+    UMFPACK,
+    CalculationConfig,
+    FastScoresOnlyMultiLCA,
+    IterativeLCA,
+    MultiLCA,
+)
 from bw2calc.errors import SolverNotAvailable
 from bw2calc.fast_scores import SOLVER_LABELS
 from bw2calc.fast_supply_arrays import FastSupplyArraysMixin
@@ -33,6 +41,7 @@ MISSING = [solver for solver in DIRECT_SOLVERS if not installed(solver)]
 # `lu_solver` doesn't factorize with PARDISO
 LU_SOLVERS = [solver for solver in INSTALLED if solver != "pardiso"]
 needs_klu = pytest.mark.skipif(not KLU, reason="pyklu not installed")
+needs_umfpack = pytest.mark.skipif(not UMFPACK, reason="scikit-umfpack not installed")
 
 # Matrices `A` with the reference products on the diagonal, like technosphere matrices
 DENSE = np.array(
@@ -51,7 +60,6 @@ def ignore_solver_warnings():
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="Using (UMFPACK|KLU|SuperLU)")
         warnings.filterwarnings("ignore", message="Performance is much better with pypardiso")
-        warnings.filterwarnings("ignore", message="`direct_solver` is 'umfpack', but")
         yield
 
 
@@ -307,15 +315,77 @@ def test_multi_lca(solver, fixture_dir):
         assert np.isclose(value, expected[key])
 
 
-def test_umfpack_warns_for_matrix_rhs(fixture_dir):
-    # Also without scikit-umfpack: scipy only looks for it when the right-hand side is a vector
-    lca = LCA({100: 1}, **example_lca_kwargs(fixture_dir))
+def umfpack_only():
+    """Patch the solves in ``bw2calc.lca_base`` so that only UMFPACK through ``lu_solver``
+    works: scipy's ``spsolve`` raises, and ``lu_solver`` records the solvers it was asked for.
+    ``spsolve`` with ``use_umfpack=True`` uses SuperLU for a matrix right-hand side; see
+    https://github.com/brightway-lca/brightway2-calc/issues/211."""
+    calls = []
+
+    def recording_lu_solver(matrix, **kwargs):
+        calls.append(kwargs.get("solver"))
+        return lu_solver(matrix, **kwargs)
+
+    def no_spsolve(*args, **kwargs):
+        raise AssertionError("scipy's `spsolve` was called")
+
+    patches = (
+        patch("bw2calc.lca_base.lu_solver", recording_lu_solver),
+        patch("bw2calc.lca_base.scipy_spsolve", no_spsolve),
+    )
+    return calls, patches
+
+
+@needs_umfpack
+def test_umfpack_matrix_rhs_uses_umfpack(fixture_dir):
+    lca = LCA(
+        {100: 1},
+        **example_lca_kwargs(fixture_dir),
+        calculation_config={"direct_solver": "umfpack"},
+    )
     lca.load_lci_data()
-    rhs = np.eye(lca.technosphere_matrix.shape[0])
-    with patch.object(LCA, "_direct_solver", return_value="umfpack"):
-        with pytest.warns(UserWarning, match="more than one right-hand side"):
-            result = lca._spsolve(lca.technosphere_matrix, rhs)
+    calls, (lu_patch, spsolve_patch) = umfpack_only()
+    with lu_patch, spsolve_patch, warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        # Integers, and non-contiguous columns, to check the conversions
+        rhs = np.arange(2 * lca.technosphere_matrix.shape[0]).reshape(-1, 2)
+        result = lca._spsolve(lca.technosphere_matrix, rhs)
+    assert calls == ["umfpack"]
+    assert result.shape == rhs.shape and result.dtype == np.float64
     assert np.allclose(lca.technosphere_matrix @ result, rhs)
+
+
+@needs_umfpack
+def test_umfpack_invert_technosphere_matrix_uses_umfpack(fixture_dir):
+    lca = LCA(
+        {100: 1},
+        **example_lca_kwargs(fixture_dir),
+        calculation_config={"direct_solver": "umfpack"},
+    )
+    lca.load_lci_data()
+    calls, (lu_patch, spsolve_patch) = umfpack_only()
+    with lu_patch, spsolve_patch:
+        inverse = lca.invert_technosphere_matrix()
+    assert calls == ["umfpack"]
+    assert np.allclose(inverse, np.linalg.inv(lca.technosphere_matrix.toarray()))
+
+
+@needs_umfpack
+def test_umfpack_multi_lca_uses_umfpack(fixture_dir):
+    lca = MultiLCA(
+        demands=DEMANDS,
+        method_config=METHOD_CONFIG,
+        **example_lca_kwargs(fixture_dir),
+        calculation_config={"direct_solver": "umfpack"},
+    )
+    calls, (lu_patch, spsolve_patch) = umfpack_only()
+    with lu_patch, spsolve_patch:
+        lca.lci()
+    lca.lcia()
+    assert calls == ["umfpack"]
+    expected = reference_scores(fixture_dir)
+    for key, value in lca.scores.items():
+        assert np.isclose(value, expected[key])
 
 
 @pytest.mark.parametrize("solver", INSTALLED)
