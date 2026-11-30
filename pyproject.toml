@@ -48,7 +48,7 @@ partitioned = [
 # wheels for Linux on ARM. UMFPACK has no wheels on PyPI; install scikit-umfpack from
 # conda-forge.
 solvers = [
-    "pyklu >=0.2; not (platform_system == 'Linux' and platform_machine == 'aarch64')",
+    "pyklu >=0.2; platform_system != 'Linux' or platform_machine != 'aarch64'",
 ]
 testing = [
     "bw2calc",
