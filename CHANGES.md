@@ -1,6 +1,6 @@
 # `bw2calc` Changelog
 
-## Unreleased
+## 4.2.0 (2026-11-30)
 
 * [#184](https://github.com/brightway-lca/brightway2-calc/issues/184): `CalculationConfig(iterative_refinement=False)` now also turns off PARDISO's iterative refinement (`iparm[7] = 0`), in the same places as UMFPACK's. With MKL before 2025.1, PARDISO still refines when pivots were perturbed, and MKL 2024 and older refine only then by default, so the setting changes nothing there
 
