@@ -7,6 +7,7 @@ from typing import Optional, Tuple
 
 import matrix_utils as mu
 import numpy as np
+from scipy.sparse import issparse
 from scipy.sparse.linalg import spsolve as scipy_spsolve
 
 from bw2calc import PYPARDISO, spsolve
@@ -20,6 +21,12 @@ else:
     PyPardisoError, PyPardisoSolver = None, None
 
 logger = logging.getLogger("bw2calc")
+
+UMFPACK_MATRIX_RHS_WARNING = (
+    "`direct_solver` is 'umfpack', but this solve has more than one right-hand side, and "
+    "`scipy.sparse.linalg.spsolve` solves these with SuperLU, which is much slower. See "
+    "https://github.com/brightway-lca/brightway2-calc/issues/211"
+)
 
 # ``LCA`` attribute name -> the ``MultiLCA`` attribute holding the same data
 PLURAL_ATTRIBUTES = {
@@ -88,6 +95,9 @@ class LCABase(Iterator):
             return spsolve(matrix, rhs, solver=self._own_pardiso_solver())
         if solver == "klu":
             return lu_solver(matrix, solver="klu")(rhs)
+        if solver == "umfpack" and not issparse(rhs) and np.ndim(rhs) > 1:
+            # scipy's `spsolve` only calls UMFPACK when `rhs` is a vector
+            warnings.warn(UMFPACK_MATRIX_RHS_WARNING, stacklevel=2)
         # Not `bw2calc.spsolve`, which is pypardiso's if it is installed. Like `lu_solver`,
         # this factorizes the transpose of a CSR matrix.
         return scipy_spsolve(matrix, rhs, use_umfpack=solver == "umfpack")

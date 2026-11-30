@@ -2,6 +2,9 @@
 
 See https://github.com/brightway-lca/brightway2-calc/issues/184."""
 
+import os
+import subprocess
+import sys
 import warnings
 from unittest.mock import patch
 
@@ -12,6 +15,7 @@ from scipy import sparse
 
 from bw2calc import KLU, LCA, CalculationConfig, FastScoresOnlyMultiLCA, IterativeLCA, MultiLCA
 from bw2calc.errors import SolverNotAvailable
+from bw2calc.fast_scores import SOLVER_LABELS
 from bw2calc.fast_supply_arrays import FastSupplyArraysMixin
 from bw2calc.utils import DIRECT_SOLVERS, lu_solver, resolve_direct_solver
 
@@ -47,10 +51,33 @@ def ignore_solver_warnings():
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="Using (UMFPACK|KLU|SuperLU)")
         warnings.filterwarnings("ignore", message="Performance is much better with pypardiso")
+        warnings.filterwarnings("ignore", message="`direct_solver` is 'umfpack', but")
         yield
 
 
 # Choosing a solver
+
+
+def test_umfpack_found_next_to_pypardiso(tmp_path):
+    # Stub packages, as neither is installed everywhere; a new process, as the probing is
+    # done when `bw2calc` is imported
+    (tmp_path / "pypardiso").mkdir()
+    (tmp_path / "pypardiso" / "__init__.py").write_text(
+        "factorized = spsolve = None\nclass PyPardisoSolver: pass\n"
+    )
+    (tmp_path / "pypardiso" / "pardiso_wrapper.py").write_text(
+        "class PyPardisoError(Exception): pass\nclass PyPardisoSolver: pass\n"
+    )
+    (tmp_path / "scikits" / "umfpack").mkdir(parents=True)
+    (tmp_path / "scikits" / "umfpack" / "__init__.py").write_text("")
+    code = (
+        "import bw2calc; from bw2calc.utils import resolve_direct_solver; "
+        "assert bw2calc.PYPARDISO and bw2calc.UMFPACK; "
+        "assert resolve_direct_solver('umfpack') == 'umfpack'; "
+        "assert resolve_direct_solver('auto') == 'pardiso'"
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), *sys.path])}
+    subprocess.run([sys.executable, "-c", code], env=env, check=True)
 
 
 def test_default_is_auto():
@@ -280,6 +307,17 @@ def test_multi_lca(solver, fixture_dir):
         assert np.isclose(value, expected[key])
 
 
+def test_umfpack_warns_for_matrix_rhs(fixture_dir):
+    # Also without scikit-umfpack: scipy only looks for it when the right-hand side is a vector
+    lca = LCA({100: 1}, **example_lca_kwargs(fixture_dir))
+    lca.load_lci_data()
+    rhs = np.eye(lca.technosphere_matrix.shape[0])
+    with patch.object(LCA, "_direct_solver", return_value="umfpack"):
+        with pytest.warns(UserWarning, match="more than one right-hand side"):
+            result = lca._spsolve(lca.technosphere_matrix, rhs)
+    assert np.allclose(lca.technosphere_matrix @ result, rhs)
+
+
 @pytest.mark.parametrize("solver", INSTALLED)
 @pytest.mark.parametrize("direction", ["forward", "adjoint"])
 def test_fast_scores(solver, direction, fixture_dir):
@@ -323,7 +361,7 @@ def test_fast_scores_superlu_only_when_explicit(fixture_dir):
 
 def test_fast_scores_warning_names_solver(fixture_dir):
     solver = LU_SOLVERS[0]
-    with pytest.warns(UserWarning, match="work better when using PARDISO"):
+    with pytest.warns(UserWarning, match=f"Using {SOLVER_LABELS[solver]} - "):
         FastScoresOnlyMultiLCA(
             demands=DEMANDS,
             method_config=METHOD_CONFIG,

@@ -50,6 +50,18 @@ try:
 except ImportError:
     pass
 
+# Probed whether or not pypardiso is installed, so that `direct_solver="umfpack"` works
+# next to PARDISO.
+_umfpack_import_error = None
+try:
+    import scikits.umfpack
+
+    UMFPACK = True
+except ModuleNotFoundError:
+    pass
+except ImportError as e:
+    _umfpack_import_error = e
+
 try:
     from pypardiso import factorized, spsolve
 
@@ -57,21 +69,18 @@ try:
 except ImportError:
     pltf = platform.machine().lower()
 
-    try:
-        import scikits.umfpack
-
-        UMFPACK = True
-    except ModuleNotFoundError:
-        if KLU:
-            pass
-        elif pltf in ARM:
-            warnings.warn(UMFPACK_WARNING)
-        elif pltf in AMD_INTEL:
-            warnings.warn(PYPARDISO_WARNING)
-        else:
-            warnings.warn("No fast sparse solver found")
-    except ImportError as e:
-        warnings.warn(f"scikit-umfpack found but couldn't be imported. Error: {e}")
+    if _umfpack_import_error is not None:
+        warnings.warn(
+            f"scikit-umfpack found but couldn't be imported. Error: {_umfpack_import_error}"
+        )
+    elif UMFPACK or KLU:
+        pass
+    elif pltf in ARM:
+        warnings.warn(UMFPACK_WARNING)
+    elif pltf in AMD_INTEL:
+        warnings.warn(PYPARDISO_WARNING)
+    else:
+        warnings.warn("No fast sparse solver found")
 
     from scipy.sparse.linalg import factorized, spsolve
 try:
