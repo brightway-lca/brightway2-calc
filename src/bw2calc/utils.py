@@ -225,6 +225,45 @@ def relative_residual(matrix: Any, solution: Any, rhs: Any) -> np.ndarray:
     return np.divide(residual, scale, out=residual.copy(), where=scale > 0)
 
 
+def estimate_forward_error(
+    matrix: Any, solution: Any, rhs: Any, solve: Callable[[np.ndarray], np.ndarray]
+) -> np.ndarray:
+    """Estimated relative forward error ``||x - matrix^-1 rhs|| / ||x||`` for each column.
+
+    The error is estimated as ``||solve(rhs - matrix @ x)|| / ||x||``, i.e. the size of one
+    step of iterative refinement, where ``solve`` solves with ``matrix``, usually with the
+    factorization which gave ``solution``.
+
+    A residual alone can't tell an accurate solution from a wrong one. In badly scaled
+    matrices like ecoinvent, with entries up to 1e10, the rounding error of ``matrix @ x`` gives
+    relative residuals of 1e-7 for solutions which are accurate to 1e-10. And for a nearly
+    singular matrix, a direct solver returns a solution with a tiny backward error, but far
+    from the true one. The correction amplifies the residual by ``matrix^-1``, as the error is,
+    so it catches the second case without rejecting the first.
+
+    Columns where ``x`` is zero have an error of zero if the correction is zero too, and
+    infinity otherwise. Columns where ``x`` has a NaN or infinite entry have an error of NaN,
+    whatever ``solve`` returns for their residual, so that they never pass a
+    ``error <= tolerance`` check.
+
+    Returns a 1-d array with one value per column of ``rhs``."""
+    rhs = as_columns(rhs)
+    solution = as_columns(solution)
+    with np.errstate(invalid="ignore", over="ignore"):
+        correction = as_columns(solve(rhs - matrix @ solution))
+        error = np.linalg.norm(correction, axis=0)
+        norm = np.linalg.norm(solution, axis=0)
+        # Not `norm > 0` alone: an infinite norm would give an error of zero
+        usable = np.isfinite(norm) & (norm > 0)
+        return np.where(
+            usable,
+            error / np.where(usable, norm, 1),
+            np.where(
+                ~np.isfinite(norm) | np.isnan(error), np.nan, np.where(error == 0, 0.0, np.inf)
+            ),
+        )
+
+
 def resolve_direct_solver(
     choice: str = "auto",
     *,
