@@ -1,20 +1,35 @@
 import warnings
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import numpy as np
 import pytest
 from scipy import sparse
 
+import bw2calc.fast_scores as fast_scores_module
 from bw2calc.errors import InaccurateSolution, OutsideTechnosphere
 from bw2calc.fast_scores import PYPARDISO, UMFPACK, FastScoresOnlyMultiLCA
 from bw2calc.multi_lca import MultiLCA
-from bw2calc.utils import get_datapackage, relative_residual
+from bw2calc.utils import estimate_forward_error, get_datapackage, relative_residual
 
 pytestmark = pytest.mark.filterwarnings("ignore:Using UMFPACK")
 
 needs_solver = pytest.mark.skipif(
     not (PYPARDISO or UMFPACK), reason="Fast sparse solvers not installed"
 )
+
+
+def corrupt_adjoint_solves(transform):
+    """Patch the adjoint solver so that `transform` is applied to every solution."""
+    original = FastScoresOnlyMultiLCA._adjoint_solver
+
+    @contextmanager
+    def patched(self):
+        with original(self) as solve:
+            yield lambda rhs: transform(solve(rhs))
+
+    return patch.object(FastScoresOnlyMultiLCA, "_adjoint_solver", patched)
+
 
 FULL_CONFIG = {
     "impact_categories": [
@@ -218,25 +233,72 @@ def test_solve_adjoint_single_column(basic_test_data):
 
 
 @needs_solver
-def test_residual_check_raises(basic_test_data):
+def test_forward_error_check_raises(basic_test_data):
     lca = FastScoresOnlyMultiLCA(
         demands=basic_test_data["demands"],
         method_config=basic_test_data["config"],
         data_objs=basic_test_data["dps"],
         direction="adjoint",
     )
-    original = FastScoresOnlyMultiLCA.solve_adjoint
-
-    def wrong(self, rhs):
-        return original(self, rhs) * 1.01
-
-    with patch.object(FastScoresOnlyMultiLCA, "solve_adjoint", wrong):
-        with pytest.raises(InaccurateSolution, match="relative residual"):
+    with corrupt_adjoint_solves(lambda solution: solution * 1.01):
+        with pytest.raises(InaccurateSolution, match="forward error of 1.0..e-02"):
             lca.calculate()
 
-        lca.residual_tolerance = None
+        lca.adjoint_max_error = 0.1
         lca.calculate()
         assert hasattr(lca, "product_scores")
+
+        lca.adjoint_max_error = None
+        lca.calculate()
+        assert hasattr(lca, "product_scores")
+
+
+@needs_solver
+def test_residual_tolerance_deprecated(basic_test_data):
+    with pytest.warns(DeprecationWarning, match="adjoint_max_error"):
+        lca = adjoint_lca(basic_test_data, residual_tolerance=None)
+    assert lca.adjoint_max_error is None
+    with pytest.warns(DeprecationWarning, match="adjoint_max_error"):
+        lca.residual_tolerance = 1e-3
+    assert lca.adjoint_max_error == 1e-3
+    with pytest.warns(DeprecationWarning, match="adjoint_max_error"):
+        assert lca.residual_tolerance == 1e-3
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        assert adjoint_lca(basic_test_data).adjoint_max_error == 1e-6
+
+
+@needs_solver
+def test_forward_error_check_raises_on_nearly_singular_technosphere(basic_test_data):
+    """With two almost identical activities, the solution is inaccurate, and is rejected."""
+    lca = fast_scores(basic_test_data, direction="adjoint")
+    matrix = lca.technosphere_matrix.toarray()
+    # Two activities with almost the same inputs and outputs
+    matrix[:, 1] = matrix[:, 0]
+    matrix[1, 1] += 1e-15 * abs(matrix).max()
+    lca.technosphere_matrix = sparse.csr_matrix(matrix)
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(InaccurateSolution, match="forward error"):
+            lca.calculate()
+
+
+@needs_solver
+def test_adjoint_error_check_reuses_factorization(basic_test_data):
+    lca = fast_scores(basic_test_data, direction="adjoint")
+    if PYPARDISO:
+        original = fast_scores_module.PyPardisoSolver.factorize
+        factorize = patch.object(
+            fast_scores_module.PyPardisoSolver, "factorize", autospec=True, side_effect=original
+        )
+    else:
+        factorize = patch.object(
+            fast_scores_module, "lu_solver", side_effect=fast_scores_module.lu_solver
+        )
+    with factorize as mock:
+        lca.calculate()
+    assert mock.call_count == 1
 
 
 def test_solve_adjoint_no_solver(basic_test_data, no_solvers_available):
@@ -282,14 +344,12 @@ def adjoint_lca(data, **kwargs):
 @needs_solver
 def test_residual_check_raises_on_nan(basic_test_data):
     lca = adjoint_lca(basic_test_data)
-    original = FastScoresOnlyMultiLCA.solve_adjoint
 
-    def with_nan(self, rhs):
-        solution = original(self, rhs)
+    def with_nan(solution):
         solution[0, 0] = np.nan
         return solution
 
-    with patch.object(FastScoresOnlyMultiLCA, "solve_adjoint", with_nan):
+    with corrupt_adjoint_solves(with_nan):
         with pytest.raises(InaccurateSolution, match=r"\('first', 'category'\).*nan"):
             lca.calculate()
 
@@ -356,12 +416,8 @@ def test_forward_removes_stale_product_scores(basic_test_data):
 @needs_solver
 def test_failed_calculation_removes_earlier_results(basic_test_data):
     lca = fast_scores(basic_test_data, direction="adjoint")
-    original = FastScoresOnlyMultiLCA.solve_adjoint
 
-    def wrong(self, rhs):
-        return original(self, rhs) * 1.01
-
-    with patch.object(FastScoresOnlyMultiLCA, "solve_adjoint", wrong):
+    with corrupt_adjoint_solves(lambda solution: solution * 1.01):
         with pytest.raises(InaccurateSolution):
             lca.calculate()
 
@@ -521,3 +577,30 @@ def test_demand_matrix_outside_technosphere(basic_test_data):
     )
     with pytest.raises(OutsideTechnosphere):
         lca._load_datapackages()
+
+
+def test_estimate_forward_error():
+    matrix = sparse.csr_matrix(np.array([[2.0, 0], [0, 4]]))
+    solve = lambda rhs: np.linalg.solve(matrix.toarray(), rhs)  # noqa: E731
+    rhs = np.array([[2.0, 0], [4, 0]])
+    assert np.allclose(estimate_forward_error(matrix, [[1.0, 0], [1, 0]], rhs, solve), 0)
+
+    # Off by 10%: the error is 0.1 / 1.1 relative to the wrong solution
+    errors = estimate_forward_error(matrix, [[1.1, 0], [1.1, 0]], rhs, solve)
+    assert np.isclose(errors[0], 0.1 / 1.1)
+    # Zero solution: zero error if correct, infinite otherwise
+    assert errors[1] == 0
+    assert np.isinf(estimate_forward_error(matrix, [0.0, 0], [2.0, 4], solve)[0])
+
+    assert estimate_forward_error(matrix, [1.0, 1], [2.0, 4], solve).shape == (1,)
+    assert np.isnan(estimate_forward_error(matrix, [np.nan, 1.0], [2.0, 4.0], solve)[0])
+
+
+def test_estimate_forward_error_nearly_singular():
+    """The residual is small relative to the matrix entries, but the error is large."""
+    matrix = np.array([[1.0, 1.0], [1.0, 1.0 + 1e-10]])
+    rhs = np.array([2.0, 2.0 + 1e-10])  # solution [1, 1]
+    wrong = np.array([1.0 + 1e3, 1.0 - 1e3])  # residual 1e-7
+    solve = lambda rhs: np.linalg.solve(matrix, rhs)  # noqa: E731
+    assert relative_residual(sparse.csr_matrix(matrix), wrong, rhs)[0] < 1e-6
+    assert estimate_forward_error(sparse.csr_matrix(matrix), wrong, rhs, solve)[0] > 0.9
