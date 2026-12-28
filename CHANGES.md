@@ -1,5 +1,9 @@
 # `bw2calc` Changelog
 
+## Unreleased
+
+* Fix `LCA.to_dataframe()` raising `KeyError: 'row_id'` when no entries are left to annotate, e.g. for an impact category with a score of zero, or when no entry is above the `fraction` cutoff. It now returns an empty dataframe with the usual columns, as it already did with `annotate=False`. The `row_id` and `col_id` columns of an empty dataframe are now integers instead of floats
+
 ## 4.2.0 (2026-11-30)
 
 * [#184](https://github.com/brightway-lca/brightway2-calc/issues/184): `CalculationConfig(iterative_refinement=False)` now also turns off PARDISO's iterative refinement (`iparm[7] = 0`), in the same places as UMFPACK's. With MKL before 2025.1, PARDISO still refines when pivots were perturbed, and MKL 2024 and older refine only then by default, so the setting changes nothing there

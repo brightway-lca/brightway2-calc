@@ -558,15 +558,17 @@ class LCA(LCABase):
             else:
                 raise ValueError("Can't understand cutoff mode")
 
+        # Without values, numpy would use floats, which can't represent all node ids
+        id_dtype = None if len(matrix.data) else np.int64
         df_data = {
             "row_index": matrix.row,
             "col_index": matrix.col,
             "amount": matrix.data,
         }
         if row_dict:
-            df_data["row_id"] = np.array([row_dict[i] for i in matrix.row])
+            df_data["row_id"] = np.array([row_dict[i] for i in matrix.row], dtype=id_dtype)
         if col_dict:
-            df_data["col_id"] = np.array([col_dict[i] for i in matrix.col])
+            df_data["col_id"] = np.array([col_dict[i] for i in matrix.col], dtype=id_dtype)
         df = pd.DataFrame(df_data)
 
         def metadata_dataframe(objs, prefix):
@@ -589,6 +591,11 @@ class LCA(LCABase):
                     dct["row_product"] = obj.get("reference product")
                 return dct
 
+            if not objs:
+                # `pd.DataFrame([])` has no columns, so nothing to merge on
+                blank = dict.fromkeys(("id", "database", "code"))
+                columns = list(dict_for_obj(blank, prefix))
+                return pd.DataFrame(columns=columns).astype({f"{prefix}id": np.int64})
             return pd.DataFrame([dict_for_obj(obj, prefix) for obj in objs])
 
         if get_node and annotate:
