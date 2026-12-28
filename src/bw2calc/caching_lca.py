@@ -16,7 +16,7 @@ class CachingLCA(LCA):
 
     def __next__(self) -> None:
         self.cache.reset()
-        super().__next__(self)
+        super().__next__()
 
     def lci_calculation(self) -> None:
         """The actual LCI calculation.
@@ -31,7 +31,7 @@ class CachingLCA(LCA):
                 self.supply_array = self.cache[key] * value
             except KeyError:
                 self.supply_array = self.solve_linear_system()
-                self.cache.add(key, self.supply_array.reshape((-1, 1)) / value)
+                self.cache.add([key], self.supply_array.reshape((-1, 1)) / value)
         else:
             self.supply_array = self.solve_linear_system()
         # Turn 1-d array into diagonal matrix
