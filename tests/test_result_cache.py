@@ -101,3 +101,12 @@ def test_reset():
     assert not hasattr(rc, "array")
     assert rc.indices == {}
     assert rc.next_index == 0
+
+
+def test_reset_before_first_use():
+    rc = ResultCache()
+    rc.reset()
+
+    assert not hasattr(rc, "array")
+    assert rc.indices == {}
+    assert rc.next_index == 0

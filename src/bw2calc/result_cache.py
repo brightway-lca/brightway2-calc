@@ -59,4 +59,5 @@ class ResultCache(Mapping):
     def reset(self) -> None:
         self.indices = dict()
         self.next_index = 0
-        delattr(self, "array")
+        if hasattr(self, "array"):
+            delattr(self, "array")
