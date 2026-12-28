@@ -373,6 +373,44 @@ def test_to_dataframe_annotated(basic_example):
     frames(expected, df)
 
 
+@pytest.mark.skipif(not bd, reason="bw2data not installed")
+@bw2test
+def test_to_dataframe_annotated_no_rows():
+    bi.add_example_database()
+    driving = bd.get_node(code="Driving an electric car")
+    database = bd.Database(driving["database"])
+    other_flow = database.new_node(code="other", name="other", type="emission")
+    other_flow.save()
+    # No process in the example database emits this flow, so its score is zero
+    unused = bd.Method(("unused",))
+    unused.register()
+    unused.write([(other_flow.id, 1.0)])
+
+    lca = bc.LCA({driving: 1}, method=("IPCC", "simple"))
+    lca.lci()
+    lca.lcia()
+    expected = lca.to_dataframe()
+    assert len(expected) == 2
+
+    # The largest entry is 92% of the total
+    df = lca.to_dataframe(cutoff=0.95, cutoff_mode="fraction")
+    assert len(df) == 0
+    assert list(df.columns) == list(expected.columns)
+
+    lca.switch_method(("unused",))
+    lca.lcia()
+    assert lca.score == 0
+    for annotate in (True, False):
+        df = lca.to_dataframe(annotate=annotate)
+        assert len(df) == 0
+        if annotate:
+            assert list(df.columns) == list(expected.columns)
+        # Node ids are too large for floats, so they must stay integers when concatenating
+        combined = pd.concat([expected, df])
+        assert combined["row_id"].tolist() == expected["row_id"].tolist()
+        assert combined["col_id"].tolist() == expected["col_id"].tolist()
+
+
 def _three_process_lca(characterization_factors):
     """One unit of each of three processes, each emitting one unit of its own flow."""
     dp = bwp.create_datapackage()
